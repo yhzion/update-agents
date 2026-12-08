@@ -585,7 +585,19 @@ fn run_phase(
         .open(out_path)?;
     let mut command = build_command(cmd, &file)?;
     let mut child = command.spawn()?;
-    let deadline = Instant::now() + timeout;
+    let Some(deadline) = Instant::now().checked_add(timeout) else {
+        // An absurd timeout must not panic after the child exists: terminate
+        // and reap it here so no updater is orphaned, then report the real
+        // error instead of a worker panic.
+        terminate(&mut child);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "timeout of {}s overflows the monotonic clock",
+                timeout.as_secs()
+            ),
+        ));
+    };
     loop {
         if let Some(exit_status) = child.try_wait()? {
             return Ok(PhaseEnd::Exit(exit_status));
@@ -1870,6 +1882,38 @@ mod tests {
         let state = lock_state(&handle.state);
         assert_eq!(state.jobs[0].status, Status::TimedOut);
         drop(state);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Regression (issue #8): an overflowing timeout used to panic at
+    /// `Instant::now() + timeout` after the spawn, orphaning the updater.
+    /// run_phase must terminate and reap the child and return the real
+    /// error instead.
+    #[test]
+    fn timeout_overflow_terminates_spawned_child() {
+        let dir = temp_dir("timeoutoverflow");
+        let log = dir.join("overflow.log");
+        let cancel = Arc::new(AtomicBool::new(false));
+        // A long-lived marker process so a leak would be observable.
+        let command = cmd("/bin/sh", &["-c", "exec sleep 8888883"]);
+        let began = Instant::now();
+        let result = run_phase(&command, Duration::MAX, &cancel, &log);
+        let elapsed = began.elapsed();
+        let Err(error) = result else {
+            panic!("overflowing timeout must be an error, not a panic");
+        };
+        assert!(
+            error.to_string().contains("overflows the monotonic clock"),
+            "the real cause must be reported: {error}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(12),
+            "the spawned child must be terminated, not left running ({elapsed:?})"
+        );
+        assert!(
+            wait_until(Duration::from_secs(5), || !argv_alive("sleep 8888883")),
+            "the spawned updater must not survive as an orphan"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
