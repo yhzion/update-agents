@@ -13,6 +13,12 @@ jobs:
     # Workstation runners (update-agents-ws here, update-agents-mac on the
     # Mac; systemd and launchd user services), not hosted images: restore
     # ubuntu-latest / macos-latest whenever hosted minutes return.
+    #
+    # This repository is public and these runners are real hosts: an approved
+    # fork PR would otherwise run its build.rs and tests on them. Only pushes
+    # and same-repository pull requests may execute here; fork PRs wait for a
+    # maintainer to land the change instead of running untrusted code.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     name: check (${{ matrix.os }})
     strategy:
       fail-fast: false
@@ -23,6 +29,7 @@ jobs:
           - os: macos
             runs-on: [self-hosted, macos]
     runs-on: ${{ matrix.runs-on }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -31,6 +38,8 @@ jobs:
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --all-targets --locked -- -D warnings
       - name: Test
-        run: cargo test
+        run: cargo test --locked
+      - name: Build
+        run: cargo build --release --locked

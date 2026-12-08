@@ -21,9 +21,11 @@ case "$(uname -s 2>/dev/null || echo unknown)" in
   *) platform=linux ;;
 esac
 
-# Global command: cargo installs to ~/.cargo/bin, which rustup setups
-# normally already have on PATH. A minimal cron or CI shell may not, so fall
-# back to the rustup dir before giving up.
+# One canonical binary: cargo installs into $CARGO_HOME/bin (the rustup
+# default is ~/.cargo/bin). Everything else — PATH resolution and cron —
+# points at that file, so self-update replaces the same bytes whichever
+# name invoked it. A minimal cron or CI shell may not have cargo on PATH,
+# so fall back to the rustup dir before giving up.
 if command -v cargo >/dev/null 2>&1; then
   cargo_bin=cargo
 elif [ -x "$HOME/.cargo/bin/cargo" ]; then
@@ -33,6 +35,25 @@ else
   exit 1
 fi
 "$cargo_bin" install --locked --path .
+canonical="${CARGO_HOME:-$HOME/.cargo}/bin/update-agents"
+if [ ! -x "$canonical" ]; then
+  echo "install.sh: cargo install did not produce $canonical" >&2
+  exit 1
+fi
+
+# ~/.local/bin usually precedes ~/.cargo/bin on PATH. Link it to the canonical
+# binary, replacing a stale regular copy left by an older install, so both
+# names run — and self-update replaces — the same file.
+local_bin="$HOME/.local/bin/update-agents"
+if [ "$local_bin" != "$canonical" ]; then
+  mkdir -p "$HOME/.local/bin"
+  if [ -d "$local_bin" ] && [ ! -L "$local_bin" ]; then
+    echo "install.sh: $local_bin is a directory; move it aside" >&2
+    exit 1
+  fi
+  rm -f "$local_bin"
+  ln -s "$canonical" "$local_bin"
+fi
 
 # Bundled catalogue, at the built-in directory the program reads.
 case "${XDG_DATA_HOME:-}" in
@@ -54,14 +75,24 @@ fi
 mkdir -p "$agents_dir"
 install -m 644 "$staged"/*.json "$agents_dir/"
 
-# Cron: daily runs at 10:00, 12:00, 15:00, 18:00. The command line sets PATH
+# Cron: daily runs at 10:00, 12:00, 15:00, 18:00, in the foreground so cron
+# sees the real exit code and mails failures. `--quiet --if-idle` keeps a
+# successful run silent and lets a scheduled run that collides with a manual
+# one exit 0 instead of failing on the run lock. The command line sets PATH
 # explicitly because cron's default PATH (/usr/bin:/bin) misses
 # version-manager and Homebrew bin dirs, and /bin/sh -c expansion resolves
-# $HOME per user. `--plain` keeps the run in the foreground, so cron sees
-# the real exit code and mails any failure output; `--bg` would return 0 on
-# the launcher's startup acknowledgement and hide the failure.
+# $HOME per user.
 marker="# update-agents scheduled runs"
-entry='0 10,12,15,18 * * * PATH="$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin" $HOME/.cargo/bin/update-agents --plain # update-agents scheduled runs'
+if [ -n "${CARGO_HOME:-}" ] && [ "${CARGO_HOME}" != "$HOME/.cargo" ]; then
+  cron_dir="$(dirname "$canonical")"
+  cron_bin="$canonical"
+else
+  # Keep $HOME literal in the crontab: it is expanded per user at run time,
+  # so moving or renaming the home directory does not strand the entry.
+  cron_dir='$HOME/.cargo/bin'
+  cron_bin='$HOME/.cargo/bin/update-agents'
+fi
+entry="0 10,12,15,18 * * * PATH=\"\$HOME/.local/bin:$cron_dir:/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin\" $cron_bin --quiet --if-idle # update-agents scheduled runs"
 
 # Scheduled lines written by this script end in the marker, and the marker
 # alone on its own line was the older shape. Installations made before the
@@ -103,16 +134,17 @@ if command -v crontab >/dev/null 2>&1; then
   scheduled=yes
 fi
 
-echo "installed: $(command -v update-agents || echo "$HOME/.cargo/bin/update-agents")"
+echo "binary:    $canonical"
+echo "link:      $local_bin -> $canonical"
 echo "catalogue: $agents_dir"
 if [ "$scheduled" = yes ]; then
-  echo "cron:      daily runs at 10:00, 12:00, 15:00, 18:00 (foreground, --plain)"
+  echo "cron:      daily runs at 10:00, 12:00, 15:00, 18:00 (foreground, --quiet --if-idle)"
   echo "verify:    crontab -l"
 else
   echo "cron:      not registered (crontab is absent on this system)"
   if [ "$platform" = windows ]; then
-    echo 'schedule:  schtasks /Create /SC DAILY /ST 10:00 /TN update-agents /TR "wsl.exe -e <linux-home>/.local/bin/update-agents --plain"'
-    echo "           repeat at 12:00, 15:00 and 18:00, replacing <linux-home>"
+    echo "schedule:  schtasks /Create /SC DAILY /ST 10:00 /TN update-agents /TR \"wsl.exe -e $canonical --quiet --if-idle\""
+    echo "           repeat at 12:00, 15:00 and 18:00"
   else
     echo "schedule:  crontab -e, then add this line:"
     echo "           $entry"
