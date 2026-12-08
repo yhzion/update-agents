@@ -828,55 +828,52 @@ fn print_catalogue(specs: &[ToolSpec], source: &str) {
     println!();
     let width = specs.iter().map(|s| s.id.len()).max().unwrap_or(5);
     for s in specs {
-        println!("{:width$}  {}", s.id, s.label, width = width);
-        println!(
-            "{:width$}  update : {} {}",
-            "",
-            s.update.program,
-            s.update.args.join(" "),
-            width = width
-        );
-        match &s.version {
-            Some(v) => println!(
-                "{:width$}  version: {} {} (line {})",
-                "",
-                v.program,
-                v.args.join(" "),
-                s.version_line,
-                width = width
-            ),
-            None => println!("{:width$}  version: (not reported)", "", width = width),
-        }
-        println!("{:width$}  resource: {}", "", s.resource, width = width);
-        if !s.failure_contains.is_empty() {
-            println!(
-                "{:width$}  failure markers: {}",
-                "",
-                s.failure_contains
-                    .iter()
-                    .map(|m| format!("\"{m}\""))
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                width = width
-            );
-        }
-        match &s.preflight {
-            Preflight::Ready => println!("{:width$}  state  : ready", "", width = width),
-            Preflight::Skipped(reason) => println!(
-                "{:width$}  state  : not detected - {}",
-                "",
-                one_line(reason),
-                width = width
-            ),
-            Preflight::Blocked(reason) => println!(
-                "{:width$}  state  : blocked - {}",
-                "",
-                one_line(reason),
-                width = width
-            ),
+        for line in spec_lines(s, width) {
+            println!("{line}");
         }
         println!();
     }
+}
+
+/// The rows of one catalogue entry. Every descriptor-supplied field gets the
+/// same single-line, bounded rendering as a preflight reason, so a label or
+/// argv containing newlines or tabs cannot break the one-row-per-line layout.
+fn spec_lines(s: &ToolSpec, width: usize) -> Vec<String> {
+    let pad = " ".repeat(width);
+    let mut lines = vec![format!("{:width$}  {}", s.id, one_line(&s.label), width = width)];
+    lines.push(format!(
+        "{pad}  update : {} {}",
+        one_line(&s.update.program),
+        one_line(&s.update.args.join(" "))
+    ));
+    match &s.version {
+        Some(v) => lines.push(format!(
+            "{pad}  version: {} {} (line {})",
+            one_line(&v.program),
+            one_line(&v.args.join(" ")),
+            s.version_line
+        )),
+        None => lines.push(format!("{pad}  version: (not reported)")),
+    }
+    lines.push(format!("{pad}  resource: {}", one_line(&s.resource)));
+    if !s.failure_contains.is_empty() {
+        lines.push(format!(
+            "{pad}  failure markers: {}",
+            s.failure_contains
+                .iter()
+                .map(|m| format!("\"{}\"", one_line(m)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    lines.push(match &s.preflight {
+        Preflight::Ready => format!("{pad}  state  : ready"),
+        Preflight::Skipped(reason) => {
+            format!("{pad}  state  : not detected - {}", one_line(reason))
+        }
+        Preflight::Blocked(reason) => format!("{pad}  state  : blocked - {}", one_line(reason)),
+    });
+    lines
 }
 
 fn fail_startup(ack_fd: Option<i32>, msg: &str, code: i32) -> i32 {
