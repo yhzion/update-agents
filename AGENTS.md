@@ -1,0 +1,54 @@
+# Project workflow (issue-driven)
+
+Every change to this repository runs through GitHub issues. Small single-unit
+fixes get one issue; a batch of changes gets an epic issue with native
+sub-issues, one leaf per independently shippable unit, and the work proceeds as
+an autonomous stamp rally (#도장깨기): claim a leaf, implement, gate, review,
+merge, close, next. Never commit work that has no issue to attach to.
+
+## Labels
+
+| Label | Meaning |
+|---|---|
+| `epic` | Tracking issue; body lists the leaf set and acceptance |
+| `leaf` | Individually shippable child of an epic |
+| `status:ready` | Unclaimed leaf; pickable |
+| `status:claimed` | Owned; the owner and worktree go in a comment |
+| `status:in-review` | Implementation done, awaiting an independent review |
+| `status:blocked` | Waiting on a dependency, failure, or external decision |
+| `status:approval` | Needs an explicit user decision before proceeding |
+| `status:done` | Verified; close or merge now |
+| `severity:p1..p3` | p1 crash/silent loss/safety gate, p2 wrong behavior with workaround, p3 hygiene |
+
+A leaf moves `ready` → `claimed` → (`blocked` | `in-review`) → `done`. Other
+agents monitor the label transitions, so set them immediately and state the
+reason for every `blocked` and `approval`. `epic` closes only when all leaves
+close.
+
+## Loop after any update
+
+1. Pick the `status:ready` leaf with the highest severity and lowest PR number.
+2. Run the full gate: `cargo fmt --all -- --check`,
+   `cargo clippy --all-targets --locked -- -D warnings`,
+   `cargo test --locked`, `cargo build --release --locked`.
+3. Install to the workstation: `scripts/install.sh`, then
+   `install -m755 target/release/update-agents ~/.local/bin/update-agents`,
+   `cmp` both copies, and smoke the global command (`--version`, `--list`).
+4. Rehearse the TUI from a tmux PTY with stub descriptors in a temporary
+   `--agents-dir` and isolated `XDG_STATE_HOME`.
+5. Commit with the issue reference, push, watch the CI run to green.
+
+## Platform care
+
+Linux and macOS are supported directly (macOS gets `ps`-based process
+inspection). Windows runs through WSL; Git Bash gets the binary and catalogue
+but no scheduling. Keep `scripts/install.sh` POSIX `sh`, keep Homebrew bin
+dirs (`/opt/homebrew/bin`, `/usr/local/bin`) on the cron PATH, and never assume
+`/proc` outside Linux or `ps` outside macOS. Tools that may be installed via
+Homebrew need their README caveat; a vendored updater that blindly re-installs
+into a package-manager prefix must be checked against a brew install.
+
+## Browser checks
+
+When a change needs a browser, drive it over the Mac tunnel with the ego-lite
+space browser (`ego-browser`), not a VM-local Chromium.

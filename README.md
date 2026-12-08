@@ -70,6 +70,9 @@ when their descriptors use the same resource.
 
 - Linux or macOS. Process inspection uses `/proc` on Linux and `ps` on macOS;
   execution relies on Unix process groups, signals, and file locking.
+- Windows through WSL (a Linux userland). Git Bash gets the binary and
+  catalogue, but `/proc` inspection is limited and the installer prints a
+  `schtasks` line instead of registering cron.
 - A Rust toolchain with Cargo and edition 2024 support to build from source.
 - The coding CLIs you want to update, already installed and configured.
 - Any updater dependencies required by their descriptors, such as `npm`, `bun`,
@@ -84,7 +87,10 @@ when their descriptors use the same resource.
 
 The bundled commands assume the installation methods listed below. For example,
 OpenCode uses Bun, Kimi CLI and Vibe use uv, and Cline and Crush use npm. Review
-or adapt the catalogue if your tools were installed differently.
+or adapt the catalogue if your tools were installed differently. A tool
+installed through Homebrew is best updated with `brew upgrade <formula>`:
+several vendor updaters replace the Homebrew copy in place, which leaves brew's
+metadata stale until the next `brew upgrade` reconciles it.
 
 ## Build and install
 
@@ -99,6 +105,10 @@ The script replaces any previously installed update-agents cron lines and
 leaves the rest of the crontab untouched. Cron skips scheduled times when the
 machine is off or asleep; missed runs are not replayed. Inspect or remove the
 entries with `crontab -l` / `crontab -e`.
+
+Where `crontab` is absent (Git Bash, bare WSL images) the install still
+succeeds and the script prints the schedule line to add manually, or a
+`schtasks` command on Windows.
 
 Clone the repository and install the binary:
 
@@ -144,6 +154,11 @@ the release's `sha256sums.txt`, and atomically replaces the running executable.
 Interactive dashboard runs also check for a newer release once a day and ask
 `Update now? [y/N]`; `--plain` and background runs print a one-line notice
 instead. The check is best-effort and never blocks or fails a run.
+
+If the binary came from a Homebrew formula, self-update replaces the file brew
+symlinks to, and the formula database catches up on the next
+`brew upgrade update-agents`; run that command instead of self-update to stay
+purely brew-managed.
 
 ## Usage
 

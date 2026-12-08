@@ -10,7 +10,9 @@ permissions:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    # Workstation runner (update-agents-ws, systemd user unit), not a hosted
+    # image: `runs-on: ubuntu-latest` whenever hosted minutes return.
+    runs-on: [self-hosted, linux]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

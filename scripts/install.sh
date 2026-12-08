@@ -8,11 +8,31 @@
 # script is safe: existing update-agents cron lines (matched by the
 # `# update-agents scheduled runs` tail marker) are removed and re-added,
 # other crontab entries are kept.
+#
+# Platforms: Linux and macOS schedule through crontab. Windows has no cron,
+# so WSL (a Linux userland) is the supported Windows path and Git Bash only
+# gets the binary and catalogue; the script prints a `schtasks` line for
+# Windows and skips scheduling elsewhere when `crontab` is missing.
 set -eu
 
+case "$(uname -s 2>/dev/null || echo unknown)" in
+  MINGW*|MSYS*|CYGWIN*) platform=windows ;;
+  Darwin) platform=macos ;;
+  *) platform=linux ;;
+esac
+
 # Global command: cargo installs to ~/.cargo/bin, which rustup setups
-# normally already have on PATH.
-cargo install --locked --path .
+# normally already have on PATH. A minimal cron or CI shell may not, so fall
+# back to the rustup dir before giving up.
+if command -v cargo >/dev/null 2>&1; then
+  cargo_bin=cargo
+elif [ -x "$HOME/.cargo/bin/cargo" ]; then
+  cargo_bin="$HOME/.cargo/bin/cargo"
+else
+  echo "install.sh: cargo not found; install Rust or put ~/.cargo/bin on PATH" >&2
+  exit 1
+fi
+"$cargo_bin" install --locked --path .
 
 # Bundled catalogue, at the built-in directory the program reads.
 case "${XDG_DATA_HOME:-}" in
@@ -50,29 +70,51 @@ entry='0 10,12,15,18 * * * PATH="$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bi
 # own schedule form (the fixed slot list and PATH prefix) so an unrelated
 # user entry that merely mentions the binary survives.
 legacy_entry='^0 10,12,15,18 \* \* \* PATH=.*\$HOME/\.cargo/bin/update-agents --bg$'
-tmp="$(mktemp)"
-# Read the current crontab. "no crontab" is the normal empty case; any other
-# failure must abort BEFORE we write anything back, otherwise installing the
-# (filtered) list would wipe the user's other cron entries.
-if ! crontab_out="$(crontab -l 2>/tmp/update-agents.crontab.err.$$)"; then
-  if grep -q "no crontab" /tmp/update-agents.crontab.err.$$; then
-    crontab_out=""
-  else
-    echo "install.sh: cannot read the current crontab; aborting without changes:" >&2
-    cat /tmp/update-agents.crontab.err.$$ >&2
-    rm -f /tmp/update-agents.crontab.err.$$ "$tmp"
-    exit 1
+scheduled=no
+# Scheduling needs crontab. Git Bash and bare WSL images have none; the
+# install still succeeds and the summary prints a manual schedule line.
+if command -v crontab >/dev/null 2>&1; then
+  tmp="$(mktemp)"
+  # Read the current crontab. "no crontab" is the normal empty case; any other
+  # failure must abort BEFORE we write anything back, otherwise installing the
+  # (filtered) list would wipe the user's other cron entries.
+  if ! crontab_out="$(crontab -l 2>/tmp/update-agents.crontab.err.$$)"; then
+    if grep -q "no crontab" /tmp/update-agents.crontab.err.$$; then
+      crontab_out=""
+    else
+      echo "install.sh: cannot read the current crontab; aborting without changes:" >&2
+      cat /tmp/update-agents.crontab.err.$$ >&2
+      case "$(cat /tmp/update-agents.crontab.err.$$ 2>/dev/null)" in
+        *"Permission denied"*)
+          echo "hint: a sandboxed shell runs with no_new_privs, which voids crontab's setgid group on the spool; retry with: bash scripts/install.sh" >&2
+          ;;
+      esac
+      rm -f /tmp/update-agents.crontab.err.$$ "$tmp"
+      exit 1
+    fi
+    rm -f /tmp/update-agents.crontab.err.$$
   fi
-  rm -f /tmp/update-agents.crontab.err.$$
+  printf '%s\n' "$crontab_out" \
+    | grep -v "$marker" \
+    | grep -v "$legacy_entry" > "$tmp" || true
+  printf '%s\n' "$entry" >> "$tmp"
+  crontab "$tmp"
+  rm -f "$tmp"
+  scheduled=yes
 fi
-printf '%s\n' "$crontab_out" \
-  | grep -v "$marker" \
-  | grep -v "$legacy_entry" > "$tmp" || true
-printf '%s\n' "$entry" >> "$tmp"
-crontab "$tmp"
-rm -f "$tmp"
 
-echo "installed: $(command -v update-agents)"
+echo "installed: $(command -v update-agents || echo "$HOME/.cargo/bin/update-agents")"
 echo "catalogue: $agents_dir"
-echo "cron:      daily runs at 10:00, 12:00, 15:00, 18:00 (foreground, --plain)"
-echo "verify:    crontab -l"
+if [ "$scheduled" = yes ]; then
+  echo "cron:      daily runs at 10:00, 12:00, 15:00, 18:00 (foreground, --plain)"
+  echo "verify:    crontab -l"
+else
+  echo "cron:      not registered (crontab is absent on this system)"
+  if [ "$platform" = windows ]; then
+    echo 'schedule:  schtasks /Create /SC DAILY /ST 10:00 /TN update-agents /TR "wsl.exe -e <linux-home>/.local/bin/update-agents --plain"'
+    echo "           repeat at 12:00, 15:00 and 18:00, replacing <linux-home>"
+  else
+    echo "schedule:  crontab -e, then add this line:"
+    echo "           $entry"
+  fi
+fi
