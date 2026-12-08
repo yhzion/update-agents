@@ -203,19 +203,29 @@ resolved executable paths and preflight state on your machine.
 
 | ID | Agent | Update command |
 |---|---|---|
+| `agent` | Cursor Agent | `agent update` |
 | `agy` | AGY | `agy update` |
 | `amp` | Amp | `amp update` |
 | `claude` | Claude Code | `claude update` |
 | `cline` | Cline | `npm install -g cline@latest` |
 | `codex` | Codex CLI | `codex update` |
 | `crush` | Crush | `npm install -g @charmland/crush@latest` |
-| `cursor-agent` | Cursor Agent | `cursor-agent update` |
 | `dcode` | Deep Agents Code | `dcode update` |
 | `droid` | Factory Droid | `droid update` |
 | `goose` | Goose | `goose update` |
 | `grok` | Grok CLI | `grok update` |
 | `omp` | OMP | `omp update` |
-| `opencode` | OpenCode | `opencode upgrade --method bun` |
+| `opencode` | OpenCode | `opencode upgrade` |
+
+Installation caveats for three of these:
+
+- `droid`: npm builds ship with auto-update disabled at build time, and
+  `droid update` exists only in the standalone install. Use the standalone
+  installer if you want this tool to keep droid current.
+- `cline` and `crush`: the npm global prefix may resolve through an nvm
+  version directory. Switching node versions moves the global install, so the
+  path resolved from cron may differ from your login shell. Point the cron
+  `PATH` at the active node version, or install these globally outside nvm.
 
 ### Add or customize an agent
 
