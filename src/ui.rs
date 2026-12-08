@@ -27,7 +27,7 @@ use std::fmt::Write as _;
 use std::io::{self, Stdout, Write as _};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -88,6 +88,7 @@ pub fn run(handle: &RunHandle, explicit: bool) -> io::Result<()> {
     install_panic_hook();
     let mut term: Term = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     enable_raw_mode()?;
+    TUI_ACTIVE.store(true, Ordering::Relaxed);
     let _guard = TermGuard;
     execute!(io::stdout(), EnterAlternateScreen)?;
     term.hide_cursor()?;
@@ -131,7 +132,10 @@ fn event_loop(dash: &mut Dashboard<'_>, term: &mut Term) -> io::Result<()> {
         if event::poll(wait)? {
             match event::read()? {
                 Event::Resize(_, _) => force_draw = true,
-                Event::Key(key) if key.kind == KeyEventKind::Press && dash.on_key(key) => {
+                Event::Key(key)
+                    if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
+                        && dash.on_key(key) =>
+                {
                     return Ok(());
                 }
                 _ => {}
@@ -183,6 +187,7 @@ struct Row {
     c_activity: String,
     version_dirty: bool,
     message_dirty: bool,
+    status_dirty: bool,
 }
 
 impl Row {
@@ -208,6 +213,7 @@ impl Row {
             c_activity: String::new(),
             version_dirty: true,
             message_dirty: true,
+            status_dirty: true,
         };
         copy_capped(&mut row.before, &job.before, TEXT_CAP);
         copy_capped(&mut row.after, &job.after, TEXT_CAP);
@@ -218,19 +224,29 @@ impl Row {
     /// Copies the mutable parts of a job into this row. Cheap in steady state:
     /// strings only re-copy when the engine actually changed them.
     fn update(&mut self, job: &Job) {
+        // A status transition changes what the version and activity cells mean:
+        // a finished row must drop the running tail text and stop dimming its
+        // version, even when the message string itself did not change.
+        if self.status != job.status {
+            self.status_dirty = true;
+        }
         self.status = job.status;
         self.exit_code = job.exit_code;
         self.started = job.started;
         self.elapsed = job.elapsed;
-        if self.before != job.before {
+        // Compare the capped forms, not the raw engine strings: the engine may
+        // hold a message longer than TEXT_CAP, and comparing the row's capped
+        // copy against the full string would report a change on every tick and
+        // re-copy it forever.
+        if self.before != capped(&job.before, TEXT_CAP) {
             copy_capped(&mut self.before, &job.before, TEXT_CAP);
             self.version_dirty = true;
         }
-        if self.after != job.after {
+        if self.after != capped(&job.after, TEXT_CAP) {
             copy_capped(&mut self.after, &job.after, TEXT_CAP);
             self.version_dirty = true;
         }
-        if self.message != job.message {
+        if self.message != capped(&job.message, TEXT_CAP) {
             copy_capped(&mut self.message, &job.message, TEXT_CAP);
             self.message_dirty = true;
         }
@@ -243,6 +259,18 @@ impl Row {
         }
         if self.message_dirty {
             self.message_dirty = false;
+            self.refresh_activity();
+        }
+        if self.status_dirty {
+            self.status_dirty = false;
+            // A terminal status must drop the running tail text and stop
+            // dimming the version, even when no string changed. Entering the
+            // running state keeps an already-set tail.
+            if self.status != Status::Running {
+                self.activity.clear();
+            }
+            self.version_dirty = true;
+            self.refresh_version();
             self.refresh_activity();
         }
         if self.status == Status::Running && self.activity.is_empty() {
@@ -711,7 +739,7 @@ impl<'a> Dashboard<'a> {
 
     /// Points the detail tail at the selected row's log when it changed.
     fn sync_detail(&mut self) {
-        if !self.detail_open || self.rows.is_empty() {
+        if !self.detail_open || self.rows.is_empty() || !self.is_visible(self.sel) {
             return;
         }
         let path = self.rows[self.sel].log.clone();
@@ -838,12 +866,22 @@ impl<'a> Dashboard<'a> {
             return;
         }
         let ratio = self.counts.done as f64 / self.counts.total as f64;
+        // Skipped tools never ran, so a bare "8/8 done" claims more work than
+        // happened. Name them in the label instead of folding them into the
+        // done count.
+        let label = if self.counts.skipped > 0 {
+            format!(
+                " {}/{} tools done ({} skipped) ",
+                self.counts.done - self.counts.skipped,
+                self.counts.total,
+                self.counts.skipped
+            )
+        } else {
+            format!(" {}/{} tools done ", self.counts.done, self.counts.total)
+        };
         let gauge = Gauge::default()
             .ratio(ratio)
-            .label(format!(
-                " {}/{} tools done ",
-                self.counts.done, self.counts.total
-            ))
+            .label(label)
             .gauge_style(Style::default().fg(ACCENT).bg(Color::DarkGray))
             .use_unicode(true);
         frame.render_widget(gauge, area);
@@ -1321,6 +1359,13 @@ fn copy_capped(dst: &mut String, src: &str, cap: usize) {
     dst.extend(src.chars().take(cap));
 }
 
+/// The first `cap` characters of `src`, the exact form `copy_capped` stores.
+/// Comparisons against a row copy must use this shape; comparing against the
+/// full engine string makes any over-cap value look changed on every tick.
+fn capped(src: &str, cap: usize) -> String {
+    src.chars().take(cap).collect()
+}
+
 fn str_width(s: &str) -> usize {
     Span::raw(s).width()
 }
@@ -1499,11 +1544,17 @@ fn mix_str(h: &mut u64, s: &str) {
 // Terminal lifecycle
 // ---------------------------------------------------------------------------
 
+/// True only while this process owns the alternate screen and raw mode. A
+/// panic on any thread must not emit terminal escape sequences when no TUI is
+/// active (for example a worker panic during a plain run).
+static TUI_ACTIVE: AtomicBool = AtomicBool::new(false);
+
 /// Restores the terminal when dropped: covers errors, early returns, panics.
 struct TermGuard;
 
 impl Drop for TermGuard {
     fn drop(&mut self) {
+        TUI_ACTIVE.store(false, Ordering::Relaxed);
         restore_terminal();
     }
 }
@@ -1518,7 +1569,9 @@ fn restore_terminal() {
 fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        restore_terminal();
+        if TUI_ACTIVE.load(Ordering::Relaxed) {
+            restore_terminal();
+        }
         previous(info);
     }));
 }
@@ -1719,5 +1772,68 @@ mod tests {
         dash.move_selection(-1);
         assert_eq!(dash.sel, 0, "moving up skips the hidden row again");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Regression (issue #23): the engine's message may exceed TEXT_CAP (its
+    /// own limit is 512). Comparing the row's capped copy against the full
+    /// string marked the row dirty on every tick and re-copied it forever.
+    #[test]
+    fn an_over_cap_message_stops_being_dirty_after_one_copy() {
+        let long = "x".repeat(TEXT_CAP + 44);
+        let job = job_with(Status::Failed, &long);
+        let mut row = Row::new(&job);
+        row.update(&job);
+        assert!(!row.message_dirty, "a settled row must not stay dirty");
+        assert_eq!(row.message, capped(&long, TEXT_CAP));
+        assert_eq!(row.message.chars().count(), TEXT_CAP);
+        row.update(&job);
+        assert!(!row.message_dirty, "a repeat update must not dirty the row");
+    }
+
+    /// Regression (issue #24): a row that finished must drop the running tail
+    /// text and stop dimming its version, even though no string changed in
+    /// the copy that triggers `update`.
+    #[test]
+    fn a_finished_row_drops_the_running_tail_and_the_dim_version() {
+        let mut running = job_with(Status::Running, "");
+        running.before = "1.0.0".to_string();
+        let mut row = Row::new(&running);
+        row.update(&running);
+        assert!(
+            row.version_dim,
+            "a running row dims the stale-but-known version"
+        );
+        row.set_tail_activity("resolving versions\n");
+        assert_eq!(row.activity, "resolving versions");
+
+        let mut finished = running.clone();
+        finished.status = Status::Succeeded;
+        finished.after = "1.1.0".to_string();
+        row.update(&finished);
+        assert_ne!(
+            row.activity, "resolving versions",
+            "a finished row must drop the running tail text"
+        );
+        assert!(
+            row.version.contains('→'),
+            "the finished row shows the version transition, got {:?}",
+            row.version
+        );
+        assert!(!row.version_dim, "a finished row must not stay dim");
+    }
+
+    /// Regression (issue #24): a skipped tool is counted separately so the
+    /// gauge cannot claim more completed work than actually ran.
+    #[test]
+    fn skipped_tools_are_named_separately_in_the_done_count() {
+        let mut counts = Counts::default();
+        counts.count(Status::Skipped);
+        counts.count(Status::Succeeded);
+        assert_eq!(counts.done, 2);
+        assert_eq!(
+            counts.done - counts.skipped,
+            1,
+            "the ran-to-completion count excludes skipped rows"
+        );
     }
 }
