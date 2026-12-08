@@ -824,17 +824,26 @@ fn sanitize_terminal(input: &str) -> String {
     let mut text_start = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
+        // `i` can land inside a multi-byte character only right after an
+        // escape skip; clamp it (and the text start) to real char
+        // boundaries so every `input[..]` slice stays panic-free.
+        while i < bytes.len() && !input.is_char_boundary(i) {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
         match bytes[i] {
             0x1B => {
                 if text_start < i {
-                    out.push_str(&input[text_start..i]);
+                    out.push_str(&clamped_slice(input, &mut text_start, i));
                 }
                 i = skip_escape_sequence(bytes, i);
                 text_start = i;
             }
             b'\n' => {
                 if text_start < i {
-                    out.push_str(&input[text_start..i]);
+                    out.push_str(&clamped_slice(input, &mut text_start, i));
                 }
                 out.push('\n');
                 i += 1;
@@ -842,7 +851,7 @@ fn sanitize_terminal(input: &str) -> String {
             }
             b'\r' => {
                 if text_start < i {
-                    out.push_str(&input[text_start..i]);
+                    out.push_str(&clamped_slice(input, &mut text_start, i));
                 }
                 if bytes.get(i + 1) != Some(&b'\n') {
                     out.push('\n');
@@ -852,7 +861,7 @@ fn sanitize_terminal(input: &str) -> String {
             }
             b'\t' => {
                 if text_start < i {
-                    out.push_str(&input[text_start..i]);
+                    out.push_str(&clamped_slice(input, &mut text_start, i));
                 }
                 out.push('\t');
                 i += 1;
@@ -860,7 +869,7 @@ fn sanitize_terminal(input: &str) -> String {
             }
             0x00..=0x08 | 0x0B | 0x0C | 0x0E..=0x1F | 0x7F => {
                 if text_start < i {
-                    out.push_str(&input[text_start..i]);
+                    out.push_str(&clamped_slice(input, &mut text_start, i));
                 }
                 i += 1;
                 text_start = i;
@@ -869,9 +878,29 @@ fn sanitize_terminal(input: &str) -> String {
         }
     }
     if text_start < bytes.len() {
-        out.push_str(&input[text_start..]);
+        let mut start = text_start;
+        out.push_str(&clamped_slice(input, &mut start, bytes.len()));
     }
     out
+}
+
+/// Emits `input[start..end]` after clamping `start` down to the previous
+/// real UTF-8 char boundary: `start` can only sit inside a multi-byte
+/// character when an escape skip set it mid-sequence (issue #4). Returns an
+/// empty string when the clamped window is empty. `end` is always a real
+/// boundary (loop positions or `bytes.len()`).
+fn clamped_slice<'a>(input: &'a str, start: &mut usize, end: usize) -> &'a str {
+    while *start < end && !input.is_char_boundary(*start) {
+        *start += 1;
+    }
+    if *start < end {
+        let slice = &input[*start..end];
+        *start = end;
+        slice
+    } else {
+        *start = end;
+        ""
+    }
 }
 
 /// Returns the index just past the escape sequence starting at `esc`.
@@ -1636,6 +1665,20 @@ mod tests {
         );
         assert_eq!(tail(&path, 0), "");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Regression (issue #4): an ESC immediately followed by a multi-byte
+    /// character used to slice `input[text_start..i]` at a non-boundary
+    /// and panic. All three shapes must sanitize cleanly.
+    #[test]
+    fn sanitize_terminal_survives_escape_then_non_ascii() {
+        assert_eq!(sanitize_terminal("\x1b\u{FFFD}ok\n"), "ok\n");
+        assert_eq!(sanitize_terminal("\x1b\u{00e9}\n"), "\n");
+        assert_eq!(sanitize_terminal("ok\x1b"), "ok");
+        // CJK 3-byte lead and emoji 4-byte lead after ESC: the skip treats
+        // the lead byte as the escape's final byte, so one char is eaten.
+        assert_eq!(sanitize_terminal("\x1b가\n"), "\n");
+        assert_eq!(sanitize_terminal("\x1b😀x"), "x");
     }
 
     /// Regression: cancellation must not leak group survivors when the
