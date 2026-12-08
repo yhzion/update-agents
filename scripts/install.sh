@@ -23,11 +23,16 @@ esac
 # would otherwise load twice and fail the whole catalogue (duplicate id).
 # This directory is program-owned; user customizations live under ~/.config.
 agents_dir="$data_home/update-agents/agents.d"
+# Stage the bundled files first: when the data directory is a symlink back
+# into this checkout, deleting stale files also empties the source glob.
+staged="$(mktemp -d)"
+trap 'rm -rf "$staged"' EXIT
+cp agents.d/*.json "$staged/"
 if [ -d "$agents_dir" ]; then
   rm -f "$agents_dir"/*.json
 fi
 mkdir -p "$agents_dir"
-install -m 644 agents.d/*.json "$agents_dir/"
+install -m 644 "$staged"/*.json "$agents_dir/"
 
 # Cron: daily runs at 10:00, 12:00, 15:00, 18:00. The command line sets PATH
 # explicitly because cron's default PATH (/usr/bin:/bin) misses
