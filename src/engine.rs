@@ -791,14 +791,11 @@ fn write_log_header(path: &Path, spec: &ToolSpec) {
         .mode(0o600)
         .open(path)
     {
-        // Deliberately no argv echo: exact argv lives in report.json, and
-        // echoing arbitrary argument text could false-positive the
-        // failure_contains scan on the engine's own header line.
-        let _ = writeln!(
-            file,
-            "{LOG_HEADER_PREFIX}{} (program {})",
-            spec.id, spec.update.program
-        );
+        // Deliberately no argv or program echo: exact argv lives in
+        // report.json, and echoing the program path would let a
+        // `failure_contains` marker that names the program (e.g. "true",
+        // "npm") match the engine's own header line and fail a clean run.
+        let _ = writeln!(file, "{LOG_HEADER_PREFIX}{}", spec.id);
     }
 }
 
@@ -1736,6 +1733,42 @@ mod tests {
         drop(state);
         let report = fs::read_to_string(dir.join("run").join("report.json")).unwrap();
         assert!(report.contains("failure_contains"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Regression (issue #20): the engine's log header must not name the
+    /// program path, or a marker such as "true"/"npm" self-matches and
+    /// fails a clean exit-0 run.
+    #[test]
+    fn header_program_path_does_not_self_match_failure_marker() {
+        let dir = temp_dir("headerselfmatch");
+        let mut clean = spec("t", "tres", "true");
+        clean.update = cmd("true", &[]);
+        clean.failure_contains = vec!["true".to_string()];
+        let mut handle = start(
+            vec![clean],
+            RunOptions {
+                jobs: 1,
+                timeout: Duration::from_secs(30),
+                run_dir: dir.join("run"),
+            },
+        )
+        .unwrap();
+        handle.wait().unwrap();
+        let state = lock_state(&handle.state);
+        let job = &state.jobs[0];
+        assert_eq!(
+            job.status,
+            Status::Succeeded,
+            "header must not contain the program path: {}",
+            job.message
+        );
+        drop(state);
+        let log = fs::read_to_string(dir.join("run").join("t.log")).unwrap();
+        assert!(
+            !log.contains("program"),
+            "log header must be id-only: {log}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
