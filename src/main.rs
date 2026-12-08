@@ -1260,8 +1260,9 @@ OPTIONS:
                           stdout is not a terminal, or TERM=dumb)
     --jobs N              Parallel updates. Default: CPU cores, capped at the
                           number of selected agents
-    --timeout SECONDS     Stop an agent update after this long (default 600,
-                          at most 86400)
+    --timeout SECONDS     Per phase (before probe, update, after probe), not
+                          per command; each phase may add up to 15s of grace.
+                          Default 600, at most 86400
     --bg                  Detach this same executable with --plain: the shell
                           returns immediately with PID, report and log paths;
                           output is captured in the run directory
