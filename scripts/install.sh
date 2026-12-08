@@ -19,8 +19,15 @@ case "${XDG_DATA_HOME:-}" in
   /*) data_home="$XDG_DATA_HOME" ;;
   *)  data_home="$HOME/.local/share" ;;
 esac
-mkdir -p "$data_home/update-agents/agents.d"
-install -m 644 agents.d/*.json "$data_home/update-agents/agents.d/"
+# Drop stale bundled descriptors first: a renamed file that keeps its id
+# would otherwise load twice and fail the whole catalogue (duplicate id).
+# This directory is program-owned; user customizations live under ~/.config.
+agents_dir="$data_home/update-agents/agents.d"
+if [ -d "$agents_dir" ]; then
+  rm -f "$agents_dir"/*.json
+fi
+mkdir -p "$agents_dir"
+install -m 644 agents.d/*.json "$agents_dir/"
 
 # Cron: daily runs at 10:00, 12:00, 15:00, 18:00. The command line sets PATH
 # explicitly because cron's default PATH (/usr/bin:/bin) misses
@@ -52,6 +59,6 @@ crontab "$tmp"
 rm -f "$tmp"
 
 echo "installed: $(command -v update-agents)"
-echo "catalogue: $data_home/update-agents/agents.d"
+echo "catalogue: $agents_dir"
 echo "cron:      daily runs at 10:00, 12:00, 15:00, 18:00 (foreground, --plain)"
 echo "verify:    crontab -l"
