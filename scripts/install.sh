@@ -83,8 +83,16 @@ install -m 644 "$staged"/*.json "$agents_dir/"
 # version-manager and Homebrew bin dirs, and /bin/sh -c expansion resolves
 # $HOME per user.
 marker="# update-agents scheduled runs"
-canonical_dir=$(dirname "$canonical")
-entry="0 10,12,15,18 * * * PATH=\"\$HOME/.local/bin:$canonical_dir:/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin\" $canonical --quiet --if-idle # update-agents scheduled runs"
+if [ -n "${CARGO_HOME:-}" ] && [ "${CARGO_HOME}" != "$HOME/.cargo" ]; then
+  cron_dir="$(dirname "$canonical")"
+  cron_bin="$canonical"
+else
+  # Keep $HOME literal in the crontab: it is expanded per user at run time,
+  # so moving or renaming the home directory does not strand the entry.
+  cron_dir='$HOME/.cargo/bin'
+  cron_bin='$HOME/.cargo/bin/update-agents'
+fi
+entry="0 10,12,15,18 * * * PATH=\"\$HOME/.local/bin:$cron_dir:/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin\" $cron_bin --quiet --if-idle # update-agents scheduled runs"
 
 # Scheduled lines written by this script end in the marker, and the marker
 # alone on its own line was the older shape. Installations made before the
