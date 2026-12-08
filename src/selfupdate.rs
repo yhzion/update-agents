@@ -10,7 +10,7 @@
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -196,7 +196,7 @@ fn install_asset(release: &Value, tag: &str, latest: &Version) -> Result<(), Str
         std::env::current_exe().map_err(|e| format!("cannot locate current executable: {e}"))?;
     let exe = resolve_install_path(&exe)?;
     let dir = install_directory(&exe)?;
-    let tmp = dir.join(format!(".update-agents.{}.tmp", std::process::id()));
+    let tmp = create_staging_file(dir)?;
 
     if let Err(e) = curl_file(&url, &tmp) {
         let _ = fs::remove_file(&tmp);
@@ -222,6 +222,47 @@ fn install_asset(release: &Value, tag: &str, latest: &Version) -> Result<(), Str
     }
     result
 }
+
+/// Create the exclusive, private file the download is written into.
+///
+/// `create_new` never follows or reuses anything already at the path, so a
+/// pre-planted symlink in a group-writable install directory (or leftover
+/// debris from an earlier crash) makes the update fail instead of
+/// redirecting the write or chmod. The random suffix also keeps old debris
+/// from blocking every later attempt. The file stays at 0o600 until its
+/// checksum matches.
+fn create_staging_file(dir: &Path) -> Result<PathBuf, String> {
+    for attempt in 0..8 {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = dir.join(format!(
+            ".update-agents.{}.{nanos}.{attempt}.tmp",
+            std::process::id()
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(_) => return Ok(path),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "cannot create staging file {}: {e}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "cannot create a unique staging file in {}",
+        dir.display()
+    ))
+}
+
 /// The file this executable really is, with every symlink component
 /// resolved. A failure aborts the replacement: renaming onto the unresolved
 /// path could replace the symlink (or write through it) instead of the
@@ -433,6 +474,22 @@ mod tests {
         // A path that cannot be resolved aborts instead of falling back to
         // the unresolved (possibly symlinked) path.
         assert!(resolve_install_path(&dir.join("missing")).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staging_file_is_exclusive_private_and_fresh() {
+        let dir = scratch("staging");
+        let first = create_staging_file(&dir).expect("create staging file");
+        let meta = fs::metadata(&first).expect("stat staging file");
+        assert!(meta.is_file(), "staging path must be a regular file");
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(first.parent(), Some(dir.as_path()));
+
+        // Each call gets a fresh file: debris from an earlier run must not
+        // block the update, and an existing path is never reused.
+        let second = create_staging_file(&dir).expect("second staging file");
+        assert_ne!(first, second);
         let _ = fs::remove_dir_all(&dir);
     }
 }
