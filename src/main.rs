@@ -1364,7 +1364,7 @@ OPTIONS:
                           number of selected agents
     --timeout SECONDS     Per update command. Default 600, at most 86400.
                           Version probes have a fixed 15s limit; terminating
-                          a timed-out command adds up to 10s of grace
+                          a timed-out command adds up to 15s of grace
     --online              Skip the offline network gate and run anyway
     --quiet               No success output; failures and errors still print
     --if-idle             Exit 0 when another run holds the lock (for cron)

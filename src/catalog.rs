@@ -835,6 +835,7 @@ fn check_process_absent_procfs(patterns: &[String]) -> Option<String> {
 
 /// A command line rendered for pattern matching, plus whether the read
 /// stopped at `CMDLINE_CAP` with bytes still unread.
+#[cfg(not(target_os = "macos"))]
 struct Cmdline {
     joined: String,
     truncated: bool,

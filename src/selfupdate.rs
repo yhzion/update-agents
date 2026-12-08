@@ -120,20 +120,24 @@ pub fn startup_check(interactive: bool) -> Startup {
     save_cache(&state, &cache);
 
     if !interactive {
-        println!(
-            "update-agents: {tag} is available (you have {current}); \
-             update with `update-agents self-update`."
+        let _ = writeln!(
+            io::stdout(),
+            "update-agents: {tag} is available (you have {current}); update with `update-agents self-update`."
         );
         return Startup::Continue;
     }
 
-    print!("update-agents: {tag} is available (you have {current}). Update now? [y/N] ");
+    let _ = write!(
+        io::stdout(),
+        "update-agents: {tag} is available (you have {current}). Update now? [y/N] "
+    );
     let _ = io::stdout().flush();
     let mut answer = String::new();
     let _ = io::stdin().read_line(&mut answer);
     let yes = matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes");
     if !yes {
-        println!(
+        let _ = writeln!(
+            io::stdout(),
             "update-agents: keeping {current}; update later with `update-agents self-update`."
         );
         // Explicit decline: this tag is settled until a newer one appears.
@@ -146,13 +150,16 @@ pub fn startup_check(interactive: bool) -> Startup {
             // Acknowledged only now that the replacement actually succeeded.
             cache.acknowledged_version = tag.clone();
             save_cache(&state, &cache);
-            println!("update-agents: updated to {tag}; the next run uses the new version.");
+            let _ = writeln!(
+                io::stdout(),
+                "update-agents: updated to {tag}; the next run uses the new version."
+            );
             Startup::Updated
         }
         // A failed attempt acknowledges nothing: the next run raises the
         // same tag again.
         Err(e) => {
-            eprintln!("update-agents: self-update failed: {e}");
+            let _ = writeln!(io::stderr(), "update-agents: self-update failed: {e}");
             Startup::Continue
         }
     }
@@ -171,7 +178,10 @@ pub fn run_self_update() -> Result<(), String> {
         Version::parse(&tag).ok_or_else(|| format!("release tag '{tag}' is not a version"))?;
     let current = Version::current();
     if latest <= current {
-        println!("update-agents: already up to date (v{current})");
+        let _ = writeln!(
+            io::stdout(),
+            "update-agents: already up to date (v{current})"
+        );
         return Ok(());
     }
     install_asset(&release, &tag, &latest)
@@ -219,7 +229,11 @@ fn install_asset(release: &Value, tag: &str, latest: &Version) -> Result<(), Str
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     } else {
-        println!("update-agents: installed v{latest} at {}", exe.display());
+        let _ = writeln!(
+            io::stdout(),
+            "update-agents: installed v{latest} at {}",
+            exe.display()
+        );
     }
     result
 }
