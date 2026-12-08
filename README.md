@@ -77,11 +77,13 @@ when their descriptors use the same resource.
 - The coding CLIs you want to update, already installed and configured.
 - Any updater dependencies required by their descriptors, such as `npm`, `bun`,
   or `uv`, plus network access when the updater needs it.
-- Network access at startup. Without it the program prints one line
-  (`no network access; exiting without updates`), exits 0, and starts
-  nothing: the probe is at most two short TCP connects, no DNS, no HTTP,
-  no child processes. The gate applies to every run, including
-  `--list` and `--dry-run`; `--help` and `--version` stay available offline.
+- Network access at startup for a foreground update run. Without it the program
+  prints one line (`no network access; exiting without updates`), exits 0, and
+  starts nothing: the probe is at most two short TCP connects, no DNS, no HTTP,
+  no child processes. `--list`/`--dry-run` read local files only and skip the
+  probe. A background launcher probes once and its child skips the probe.
+  `--online` skips the gate for proxy-only or filtered networks. `--help` and
+  `--version` stay available offline.
 - An interactive terminal for the TUI. Non-terminal input or output, or
   `TERM=dumb`, selects plain mode automatically.
 
@@ -174,6 +176,9 @@ update-agents claude codex omp
 
 # Limit parallel work and set the per-update timeout
 update-agents --jobs 4 --timeout 600
+
+# Skip the offline network gate (for a proxy-only network)
+update-agents --online
 
 # Use non-interactive status output
 update-agents --plain pi omp

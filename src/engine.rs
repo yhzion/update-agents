@@ -43,6 +43,9 @@ const MAX_TAIL_BYTES: usize = 1024 * 1024;
 /// instead of being silently skipped; the catalogue rejects them at load.
 const SCAN_CHUNK: usize = 64 * 1024;
 const MAX_MARKER_BYTES: usize = 4096;
+/// Per-job log ceiling. A runaway updater is terminated and the job fails
+/// instead of growing a file until the disk fills.
+const MAX_LOG_BYTES: u64 = 32 * 1024 * 1024;
 /// Prefix of the engine's own log header line. Same literal ui uses to keep
 /// internal command text out of overview rows and failure messages.
 const LOG_HEADER_PREFIX: &str = "# update-agents job ";
@@ -75,6 +78,13 @@ impl RunHandle {
             },
             None => Ok(()),
         }
+    }
+
+    /// True once the scheduler thread has returned, including a failed
+    /// finish (report write error or panic). UI drivers use this so a report
+    /// failure cannot leave them polling `done` forever.
+    pub fn is_finished(&self) -> bool {
+        self.join.as_ref().is_some_and(|join| join.is_finished())
     }
 }
 
@@ -351,6 +361,7 @@ enum PhaseEnd {
     Exit(ExitStatus),
     TimedOut,
     Cancelled,
+    LogLimit,
 }
 
 /// Runs one job end to end: before-version, update, after-version. The
@@ -468,6 +479,14 @@ fn run_job(engine: &Engine, spec: &ToolSpec) -> Outcome {
             primary = "cancelled".to_string();
             abort = true;
         }
+        Ok(PhaseEnd::LogLimit) => {
+            status = Status::Failed;
+            primary = format!(
+                "log exceeded the {} MiB limit; update terminated",
+                MAX_LOG_BYTES / (1024 * 1024)
+            );
+            abort = true;
+        }
     }
 
     if !abort {
@@ -531,6 +550,10 @@ fn collect_version(
             VERSION_TIMEOUT.as_secs()
         )),
         Ok(PhaseEnd::Cancelled) => return true,
+        Ok(PhaseEnd::LogLimit) => notes.push(format!(
+            "{label} version log exceeded the {} MiB limit",
+            MAX_LOG_BYTES / (1024 * 1024)
+        )),
         Err(error) => notes.push(format!("{label} version: {error}")),
     }
     false
@@ -641,9 +664,17 @@ fn run_phase(
         // A `try_wait` error (or any panic below) drops the guard, which
         // terminates the running child before this phase returns or the
         // panic unwinds past the lease.
+        // A bounded log is part of the safety contract: a verbose updater
+        // must not be able to fill the disk.
+        if log_exceeded(out_path) {
+            return Ok(PhaseEnd::LogLimit);
+        }
         match guard.child().try_wait() {
             Ok(Some(exit_status)) => {
                 guard.disarm();
+                if log_exceeded(out_path) {
+                    return Ok(PhaseEnd::LogLimit);
+                }
                 return Ok(PhaseEnd::Exit(exit_status));
             }
             Ok(None) => {}
@@ -657,6 +688,14 @@ fn run_phase(
         }
         thread::sleep(POLL_INTERVAL);
     }
+}
+
+/// True once a job log has passed the per-job ceiling. A metadata failure
+/// is not a cap hit: the phase still gets its normal start/wait error.
+fn log_exceeded(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|meta| meta.len() > MAX_LOG_BYTES)
+        .unwrap_or(false)
 }
 
 /// Owns the spawned child for one phase. Dropping it terminates and reaps
@@ -843,6 +882,9 @@ fn build_command(cmd: &CommandSpec, out: &File) -> io::Result<Command> {
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file))
         .current_dir(neutral_cwd());
+    if let Some(path) = crate::catalog::child_path() {
+        command.env("PATH", path);
+    }
     unsafe {
         command.pre_exec(|| {
             if libc::setpgid(0, 0) != 0 {
@@ -2357,6 +2399,73 @@ mod tests {
         handle.wait().unwrap();
         let mode = fs::metadata(&run_dir).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700, "run dir mode must be forced to 0700");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Regression: a failed report write must surface through `wait` and
+    /// must not leave a plain/TUI driver polling `done` forever.
+    #[test]
+    fn report_write_failure_is_surfaced_without_a_hang() {
+        let dir = temp_dir("reportfail");
+        let run_dir = dir.join("run");
+        fs::create_dir_all(run_dir.join("report.json")).unwrap();
+        let mut handle = start(
+            vec![spec("ok", "rres", "echo hi")],
+            RunOptions {
+                jobs: 1,
+                timeout: Duration::from_secs(30),
+                run_dir: run_dir.clone(),
+            },
+        )
+        .unwrap();
+        assert!(
+            wait_until(Duration::from_secs(10), || handle.is_finished()),
+            "scheduler must finish even when the report cannot be renamed"
+        );
+        {
+            let state = lock_state(&handle.state);
+            assert!(
+                !state.done,
+                "done must not claim a report that does not exist"
+            );
+        }
+        let error = handle.wait().expect_err("report failure must be returned");
+        assert!(
+            !error.to_string().is_empty(),
+            "the report error must be reported"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A runaway updater log is capped: the job fails and the child is gone.
+    #[test]
+    fn oversized_log_fails_the_job() {
+        let dir = temp_dir("logcap");
+        let specs = vec![spec("noisy", "nres", "yes x | head -c 40000000")];
+        let mut handle = start(
+            specs,
+            RunOptions {
+                jobs: 1,
+                timeout: Duration::from_secs(60),
+                run_dir: dir.join("run"),
+            },
+        )
+        .unwrap();
+        handle.wait().unwrap();
+        let state = lock_state(&handle.state);
+        let job = &state.jobs[0];
+        assert_eq!(job.status, Status::Failed, "{}", job.message);
+        assert!(
+            job.message.contains("log exceeded"),
+            "unexpected message: {}",
+            job.message
+        );
+        let log_len = fs::metadata(&job.log).unwrap().len();
+        assert!(
+            log_len > MAX_LOG_BYTES,
+            "the test writer must exceed the cap ({log_len})"
+        );
+        drop(state);
         let _ = fs::remove_dir_all(&dir);
     }
 }

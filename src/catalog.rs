@@ -16,7 +16,7 @@
 
 use std::collections::HashMap;
 use std::env;
-use std::ffi::{CString, OsStr};
+use std::ffi::{CString, OsStr, OsString};
 use std::fs;
 use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
@@ -397,7 +397,7 @@ fn expand_home(value: &str) -> Option<PathBuf> {
 
 /// Directories searched for bare program names: PATH first, then the known
 /// version-manager bin dirs that are commonly absent from non-login PATH.
-fn program_search_dirs() -> Vec<PathBuf> {
+pub(crate) fn program_search_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(path) = env::var_os("PATH") {
         dirs.extend(env::split_paths(&path).filter(|d| !d.as_os_str().is_empty()));
@@ -408,7 +408,27 @@ fn program_search_dirs() -> Vec<PathBuf> {
         dirs.push(home.join(".grok/bin"));
         dirs.push(home.join(".bun/bin"));
     }
-    dirs
+    // Keep the first occurrence of each directory: PATH often contains the
+    // same bin dir more than once, and the child PATH must stay compact.
+    let mut unique = Vec::with_capacity(dirs.len());
+    for dir in dirs {
+        if !unique.iter().any(|seen| seen == &dir) {
+            unique.push(dir);
+        }
+    }
+    unique
+}
+
+/// PATH value for updater children. Preflight resolves bare programs through
+/// `program_search_dirs`; the child must search the same directories, or a
+/// descriptor can be `ready` and still fail when its updater invokes a bare
+/// helper (for example `env`, npm shebangs, or a vendor launcher).
+pub(crate) fn child_path() -> Option<OsString> {
+    let dirs = program_search_dirs();
+    if dirs.is_empty() {
+        return None;
+    }
+    env::join_paths(dirs).ok()
 }
 
 /// Executable in the sense of `access(2)` with `X_OK`, which is what the

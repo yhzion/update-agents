@@ -118,6 +118,9 @@ fn event_loop(dash: &mut Dashboard<'_>, term: &mut Term) -> io::Result<()> {
             dash.drawn_sig = dash.sig;
             force_draw = false;
         }
+        if dash.scheduler_finished && !dash.done {
+            return Ok(());
+        }
         let wait = match dash.completion_remaining(Instant::now()) {
             Some(remaining) if remaining.is_zero() => return Ok(()),
             Some(remaining) => remaining.min(IDLE_POLL),
@@ -444,6 +447,10 @@ struct Dashboard<'a> {
     tail_pending: bool,
     counts: Counts,
     done: bool,
+    /// The engine scheduler has returned. Normally this arrives with `done`;
+    /// a failed report write sets it without `done`, and the dashboard must
+    /// exit so `main` can report the error instead of polling forever.
+    scheduler_finished: bool,
     exit_at: Option<Instant>,
     cancelled: bool,
     /// Run clock: live while running, latched at the first done snapshot so
@@ -475,6 +482,7 @@ impl<'a> Dashboard<'a> {
             tail_pending: false,
             counts: Counts::default(),
             done: false,
+            scheduler_finished: false,
             exit_at: None,
             cancelled: false,
             run_elapsed: 0,
@@ -487,6 +495,7 @@ impl<'a> Dashboard<'a> {
     /// the reusable row buffers. No disk I/O happens under the lock.
     fn snapshot(&mut self) {
         let handle = self.handle;
+        let scheduler_finished = handle.is_finished();
         let (finished, started) = {
             let state = lock_state(&handle.state);
             if self.rows.len() != state.jobs.len() {
@@ -516,6 +525,7 @@ impl<'a> Dashboard<'a> {
             self.run_elapsed = started.elapsed().as_secs();
         }
         self.done = finished;
+        self.scheduler_finished = scheduler_finished;
         if !finished {
             self.run_elapsed = started.elapsed().as_secs();
         }

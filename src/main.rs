@@ -51,6 +51,49 @@ const EX_FAILURE: i32 = 1;
 const EX_USAGE: i32 = 2;
 const EX_BLOCKED: i32 = 3;
 
+/// User-facing output must never panic when the consumer closes the pipe
+/// (Rust ignores SIGPIPE, so `println!` would panic with EPIPE). Write
+/// failures are ignored; the run itself keeps its own result.
+fn out_write(args: std::fmt::Arguments<'_>, newline: bool) {
+    let mut out = io::stdout().lock();
+    let _ = out.write_fmt(args);
+    if newline {
+        let _ = out.write_all(b"\n");
+    }
+}
+
+fn err_write(args: std::fmt::Arguments<'_>, newline: bool) {
+    let mut err = io::stderr().lock();
+    let _ = err.write_fmt(args);
+    if newline {
+        let _ = err.write_all(b"\n");
+    }
+}
+
+macro_rules! outln {
+    () => {
+        out_write(format_args!(""), true);
+    };
+    ($($arg:tt)*) => {
+        out_write(format_args!($($arg)*), true)
+    };
+}
+
+macro_rules! outtext {
+    ($($arg:tt)*) => {
+        out_write(format_args!($($arg)*), false)
+    };
+}
+
+macro_rules! errln {
+    () => {
+        err_write(format_args!(""), true);
+    };
+    ($($arg:tt)*) => {
+        err_write(format_args!($($arg)*), true)
+    };
+}
+
 // ---------------------------------------------------------------------------
 // Signal bridge: async-signal-safe atomic cancel propagation to the engine.
 // ---------------------------------------------------------------------------
@@ -113,6 +156,9 @@ struct Options {
     list: bool,
     plain: bool,
     bg: bool,
+    online: bool,
+    quiet: bool,
+    if_idle: bool,
     jobs: Option<usize>,
     timeout: Option<u64>,
     agents_dir: Option<PathBuf>,
@@ -126,6 +172,9 @@ fn parse_args(args: &[OsString]) -> Result<Options, String> {
         list: false,
         plain: false,
         bg: false,
+        online: false,
+        quiet: false,
+        if_idle: false,
         jobs: None,
         timeout: None,
         agents_dir: None,
@@ -152,7 +201,8 @@ fn parse_args(args: &[OsString]) -> Result<Options, String> {
                         o.timeout = Some(parse_secs(&value.to_string_lossy(), "--timeout")?)
                     }
                     "--agents-dir" => o.agents_dir = Some(dir_value(value)?),
-                    "--help" | "--version" | "--list" | "--dry-run" | "--plain" | "--bg" => {
+                    "--help" | "--version" | "--list" | "--dry-run" | "--plain" | "--bg"
+                    | "--online" | "--quiet" | "--if-idle" => {
                         return Err(format!("{name} does not take a value"));
                     }
                     _ => return Err(format!("unknown option '{name}' (try --help)")),
@@ -167,6 +217,9 @@ fn parse_args(args: &[OsString]) -> Result<Options, String> {
                 "--list" | "--dry-run" => o.list = true,
                 "--plain" => o.plain = true,
                 "--bg" => o.bg = true,
+                "--online" => o.online = true,
+                "--quiet" => o.quiet = true,
+                "--if-idle" => o.if_idle = true,
                 "--jobs" => {
                     i += 1;
                     let v = arg_value(args, i, "--jobs")?;
@@ -451,7 +504,7 @@ fn bg_launch(args: &[OsString]) -> i32 {
     let exe = match std::env::current_exe() {
         Ok(e) => e,
         Err(e) => {
-            eprintln!("update-agents: cannot resolve own executable: {e}");
+            errln!("update-agents: cannot resolve own executable: {e}");
             return EX_FAILURE;
         }
     };
@@ -475,7 +528,7 @@ fn bg_launch(args: &[OsString]) -> i32 {
     // pipe() without CLOEXEC so the write end survives the child's exec().
     let mut fds: [libc::c_int; 2] = [0; 2];
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        eprintln!(
+        errln!(
             "update-agents: cannot create ack pipe: {}",
             io::Error::last_os_error()
         );
@@ -514,7 +567,7 @@ fn bg_launch(args: &[OsString]) -> i32 {
         Ok(c) => c,
         Err(e) => {
             unsafe { libc::close(read_fd) };
-            eprintln!("update-agents: cannot start background process: {e}");
+            errln!("update-agents: cannot start background process: {e}");
             return EX_FAILURE;
         }
     };
@@ -527,24 +580,32 @@ fn bg_launch(args: &[OsString]) -> i32 {
     match ack.as_deref() {
         Some(line) if line.starts_with(ACK_PREFIX) => {
             let dir = line[ACK_PREFIX.len()..].trim();
-            println!("background update started (pid {pid})");
-            println!("report: {dir}/{REPORT_NAME}");
-            println!("log:    {dir}/{SESSION_LOG_NAME}");
+            outln!("background update started (pid {pid})");
+            outln!("report: {dir}/{REPORT_NAME}");
+            outln!("log:    {dir}/{SESSION_LOG_NAME}");
             EX_OK
         }
         Some(line) if line.starts_with(FAIL_PREFIX) => {
-            eprintln!(
-                "update-agents: background run failed to start: {}",
-                &line[FAIL_PREFIX.len()..]
-            );
-            EX_FAILURE
+            let rest = &line[FAIL_PREFIX.len()..];
+            let (code, message) = match rest.split_once(' ') {
+                Some((code, message)) => code
+                    .parse::<i32>()
+                    .map(|code| (code, message))
+                    .unwrap_or((EX_FAILURE, rest)),
+                None => (EX_FAILURE, rest),
+            };
+            errln!("update-agents: background run failed to start: {message}");
+            match code {
+                EX_FAILURE | EX_USAGE | EX_BLOCKED => code,
+                _ => EX_FAILURE,
+            }
         }
         Some(line) => {
-            eprintln!("update-agents: unexpected background acknowledgement: {line}");
+            errln!("update-agents: unexpected background acknowledgement: {line}");
             EX_FAILURE
         }
         None => {
-            eprintln!(
+            errln!(
                 "update-agents: background process (pid {pid}) did not acknowledge startup (it exited early or took too long)"
             );
             EX_FAILURE
@@ -710,20 +771,32 @@ fn exit_code(state: &RunState) -> i32 {
 }
 
 /// Wait for the engine, print the engine summary, derive the exit code.
-fn finish(handle: &mut RunHandle, explicit: bool) -> i32 {
+/// Quiet success prints nothing; failures always print the summary.
+fn finish(handle: &mut RunHandle, explicit: bool, quiet: bool) -> i32 {
     let wait_result = handle.wait();
     let snap = snapshot(handle);
-    println!();
-    println!("{}", engine::summary(&snap, explicit));
+    let code = exit_code(&snap);
+    if !quiet || code != EX_OK {
+        outln!();
+        outln!("{}", engine::summary(&snap, explicit));
+    }
     if let Err(e) = wait_result {
-        eprintln!("update-agents: engine: {e}");
+        errln!("update-agents: engine: {e}");
         return EX_FAILURE;
     }
-    exit_code(&snap)
+    code
 }
 
 /// Non-interactive run: real status-transition lines, then the summary.
-fn plain_run(handle: &RunHandle, jobs: usize, timeout_secs: u64, run_dir: &Path, explicit: bool) {
+/// `quiet` suppresses success output; failures still reach `finish`.
+fn plain_run(
+    handle: &RunHandle,
+    jobs: usize,
+    timeout_secs: u64,
+    run_dir: &Path,
+    explicit: bool,
+    quiet: bool,
+) {
     let (count, hidden) = {
         let st = handle.state.lock().unwrap_or_else(|p| p.into_inner());
         let hidden = st
@@ -733,8 +806,10 @@ fn plain_run(handle: &RunHandle, jobs: usize, timeout_secs: u64, run_dir: &Path,
             .count();
         (st.jobs.len(), hidden)
     };
-    println!("{}", updating_header(count, hidden, jobs, timeout_secs));
-    println!("run dir: {}", run_dir.display());
+    if !quiet {
+        outln!("{}", updating_header(count, hidden, jobs, timeout_secs));
+        outln!("run dir: {}", run_dir.display());
+    }
     let mut last: Vec<Status> = vec![Status::Queued; count];
     let mut cancel_noted = false;
     loop {
@@ -742,15 +817,17 @@ fn plain_run(handle: &RunHandle, jobs: usize, timeout_secs: u64, run_dir: &Path,
             let st = handle.state.lock().unwrap_or_else(|p| p.into_inner());
             (collect_transitions(&mut last, &st.jobs, explicit), st.done)
         };
-        for line in &lines {
-            println!("{line}");
+        if !quiet {
+            for line in &lines {
+                outln!("{line}");
+            }
         }
-        if done {
+        if done || handle.is_finished() {
             return;
         }
-        if !cancel_noted && handle.cancel.load(Ordering::SeqCst) {
+        if !quiet && !cancel_noted && handle.cancel.load(Ordering::SeqCst) {
             cancel_noted = true;
-            println!("cancellation requested, stopping running updates");
+            outln!("cancellation requested, stopping running updates");
         }
         std::thread::sleep(Duration::from_millis(150));
     }
@@ -823,15 +900,15 @@ fn one_line(s: &str) -> String {
 
 /// Safe catalogue view: exact argv, no execution, no fabricated state.
 fn print_catalogue(specs: &[ToolSpec], source: &str) {
-    println!("update-agents {PKG_VERSION} - {} agent(s)", specs.len());
-    println!("{source}");
-    println!();
+    outln!("update-agents {PKG_VERSION} - {} agent(s)", specs.len());
+    outln!("{source}");
+    outln!();
     let width = specs.iter().map(|s| s.id.len()).max().unwrap_or(5);
     for s in specs {
         for line in spec_lines(s, width) {
-            println!("{line}");
+            outln!("{line}");
         }
-        println!();
+        outln!();
     }
 }
 
@@ -883,17 +960,17 @@ fn spec_lines(s: &ToolSpec, width: usize) -> Vec<String> {
 
 fn fail_startup(ack_fd: Option<i32>, msg: &str, code: i32) -> i32 {
     if let Some(fd) = ack_fd {
-        bg_send_ack(fd, &format!("{FAIL_PREFIX}{msg}"));
+        bg_send_ack(fd, &format!("{FAIL_PREFIX}{code} {msg}"));
     }
-    eprintln!("update-agents: {msg}");
+    errln!("update-agents: {msg}");
     code
 }
 
 fn fail_usage(msg: &str, ack_fd: Option<i32>) -> i32 {
     if let Some(fd) = ack_fd {
-        bg_send_ack(fd, &format!("{FAIL_PREFIX}{msg}"));
+        bg_send_ack(fd, &format!("{FAIL_PREFIX}{EX_USAGE} {msg}"));
     }
-    eprintln!("update-agents: {msg}");
+    errln!("update-agents: {msg}");
     EX_USAGE
 }
 
@@ -959,6 +1036,14 @@ fn offline_gate_blocks(ack_fd: Option<i32>, list: bool, network: bool) -> bool {
     ack_fd.is_none() && !list && !network
 }
 
+/// True only when the foreground process actually has to probe the network.
+/// List mode reads local files, a background child's launcher already probed,
+/// and `--online` explicitly skips the gate. Keeping this predicate separate
+/// makes the lazy call testable without a real network.
+fn network_probe_required(ack_fd: Option<i32>, list: bool, online: bool) -> bool {
+    ack_fd.is_none() && !list && !online
+}
+
 fn real_main() -> i32 {
     install_signal_handlers();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -977,7 +1062,7 @@ fn real_main() -> i32 {
         return match selfupdate::run_self_update() {
             Ok(()) => EX_OK,
             Err(e) => {
-                eprintln!("update-agents: {e}");
+                errln!("update-agents: {e}");
                 EX_FAILURE
             }
         };
@@ -988,12 +1073,12 @@ fn real_main() -> i32 {
         Err(e) => return fail_usage(&e, ack_fd),
     };
     if opts.help {
-        println!("update-agents {PKG_VERSION} - update AI coding agents in parallel\n");
-        print!("{HELP}");
+        outln!("update-agents {PKG_VERSION} - update AI coding agents in parallel\n");
+        outtext!("{HELP}");
         return EX_OK;
     }
     if opts.version {
-        println!("update-agents {PKG_VERSION}");
+        outln!("update-agents {PKG_VERSION}");
         return EX_OK;
     }
 
@@ -1006,8 +1091,10 @@ fn real_main() -> i32 {
     // network loss after launch is the updaters' own failure to handle.
     // List mode (--list/--dry-run) also skips it: printing the catalogue reads
     // local files only, so an offline machine still gets the list.
-    if offline_gate_blocks(ack_fd, opts.list, has_network()) {
-        println!("update-agents: no network access; exiting without updates");
+    let probe_network = network_probe_required(ack_fd, opts.list, opts.online);
+    let network = if probe_network { has_network() } else { false };
+    if offline_gate_blocks(ack_fd, opts.list, network || opts.online) {
+        outln!("update-agents: no network access; exiting without updates");
         return EX_OK;
     }
 
@@ -1015,6 +1102,9 @@ fn real_main() -> i32 {
     if opts.bg && !bg_child {
         if opts.list {
             return fail_usage("--bg cannot be combined with --list/--dry-run", ack_fd);
+        }
+        if opts.if_idle {
+            return fail_usage("--if-idle cannot be combined with --bg", ack_fd);
         }
         return bg_launch(&args);
     }
@@ -1026,6 +1116,7 @@ fn real_main() -> i32 {
 /// stdin and stdout, plain/background modes off, and a capable `TERM`.
 fn wants_tui(opts: &Options, bg_child: bool) -> bool {
     !opts.plain
+        && !opts.quiet
         && !bg_child
         && std::io::stdin().is_terminal()
         && std::io::stdout().is_terminal()
@@ -1112,7 +1203,7 @@ fn run_updates(args: &[OsString], opts: &Options, bg_child: bool, ack_fd: Option
 
     // New-version notice / optional y/N self-update, before any updater runs:
     // a self-update exits here without launching work or taking the run lock.
-    if ack_fd.is_none() && !opts.list {
+    if ack_fd.is_none() && !opts.list && !opts.quiet {
         match selfupdate::startup_check(wants_tui(opts, bg_child)) {
             selfupdate::Startup::Updated => return EX_OK,
             selfupdate::Startup::Continue => {}
@@ -1145,6 +1236,12 @@ fn run_updates(args: &[OsString], opts: &Options, bg_child: bool, ack_fd: Option
     let _lock = match acquire_lock(&state_dir) {
         Ok(Some(l)) => l,
         Ok(None) => {
+            if opts.if_idle {
+                if !opts.quiet {
+                    outln!("another update-agents run is already in progress; skipping");
+                }
+                return EX_OK;
+            }
             return fail_startup(
                 ack_fd,
                 "another update-agents run is already in progress",
@@ -1210,14 +1307,11 @@ fn run_updates(args: &[OsString], opts: &Options, bg_child: bool, ack_fd: Option
 
     let code = if tui {
         match ui::run(&handle, explicit) {
-            Ok(()) => {
-                println!();
-                finish(&mut handle, explicit)
-            }
+            Ok(()) => finish(&mut handle, explicit, opts.quiet),
             Err(e) => {
                 handle.cancel.store(true, Ordering::SeqCst);
                 if let Err(we) = handle.wait() {
-                    eprintln!("update-agents: engine: {we}");
+                    errln!("update-agents: engine: {we}");
                 }
                 let snap = snapshot(&handle);
                 // The terminal is often the very thing that failed: report
@@ -1240,8 +1334,8 @@ fn run_updates(args: &[OsString], opts: &Options, bg_child: bool, ack_fd: Option
             }
         }
     } else {
-        plain_run(&handle, jobs, timeout_secs, &run_dir, explicit);
-        finish(&mut handle, explicit)
+        plain_run(&handle, jobs, timeout_secs, &run_dir, explicit, opts.quiet);
+        finish(&mut handle, explicit, opts.quiet)
     };
 
     unpublish_cancel();
@@ -1268,12 +1362,16 @@ OPTIONS:
                           stdout is not a terminal, or TERM=dumb)
     --jobs N              Parallel updates. Default: CPU cores, capped at the
                           number of selected agents
-    --timeout SECONDS     Per phase (before probe, update, after probe), not
-                          per command; each phase may add up to 15s of grace.
-                          Default 600, at most 86400
+    --timeout SECONDS     Per update command. Default 600, at most 86400.
+                          Version probes have a fixed 15s limit; terminating
+                          a timed-out command adds up to 10s of grace
+    --online              Skip the offline network gate and run anyway
+    --quiet               No success output; failures and errors still print
+    --if-idle             Exit 0 when another run holds the lock (for cron)
     --bg                  Detach this same executable with --plain: the shell
                           returns immediately with PID, report and log paths;
                           output is captured in the run directory
+                          (cannot be combined with --if-idle)
     --agents-dir DIR      Load agents only from DIR (replaces the builtin and
                           user catalogue defaults; forwarded to --bg children)
     --version             Print version and exit
@@ -1437,6 +1535,35 @@ mod tests {
         assert!(!offline_gate_blocks(Some(9), false, false));
         // Any connectivity lets the run proceed.
         assert!(!offline_gate_blocks(None, false, true));
+    }
+
+    #[test]
+    fn network_probe_is_required_only_for_foreground_updates() {
+        assert!(network_probe_required(None, false, false));
+        assert!(
+            !network_probe_required(None, true, false),
+            "--list must not probe"
+        );
+        assert!(
+            !network_probe_required(Some(9), false, false),
+            "a background child's launcher already probed"
+        );
+        assert!(
+            !network_probe_required(None, false, true),
+            "--online must skip the probe"
+        );
+    }
+
+    #[test]
+    fn parses_online_quiet_and_if_idle() {
+        let args: Vec<OsString> = ["--online", "--quiet", "--if-idle"]
+            .iter()
+            .map(OsString::from)
+            .collect();
+        let opts = parse_args(&args).expect("new flags parse");
+        assert!(opts.online);
+        assert!(opts.quiet);
+        assert!(opts.if_idle);
     }
 
     #[test]
