@@ -56,6 +56,10 @@ jobs:
 
   release:
     needs: build
+    # workflow_dispatch has no tag: GITHUB_REF_NAME would be the branch name,
+    # `/releases/latest` would return a non-version tag, and every client
+    # update notice would silently stop. Only v* tags may publish.
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     env:
       GH_REPO: ${{ github.repository }}
