@@ -38,6 +38,13 @@ install -m 644 agents.d/*.json "$agents_dir/"
 marker="# update-agents scheduled runs"
 entry='0 10,12,15,18 * * * PATH="$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin" $HOME/.cargo/bin/update-agents --plain # update-agents scheduled runs'
 
+# Scheduled lines written by this script end in the marker, and the marker
+# alone on its own line was the older shape. Installations made before the
+# marker moved onto the entry line also have a bare `update-agents --bg`
+# line: drop that legacy shape too, but only when the line is this script's
+# own schedule form (the fixed slot list and PATH prefix) so an unrelated
+# user entry that merely mentions the binary survives.
+legacy_entry='^0 10,12,15,18 \* \* \* PATH=.*\$HOME/\.cargo/bin/update-agents --bg$'
 tmp="$(mktemp)"
 # Read the current crontab. "no crontab" is the normal empty case; any other
 # failure must abort BEFORE we write anything back, otherwise installing the
@@ -53,7 +60,9 @@ if ! crontab_out="$(crontab -l 2>/tmp/update-agents.crontab.err.$$)"; then
   fi
   rm -f /tmp/update-agents.crontab.err.$$
 fi
-printf '%s\n' "$crontab_out" | grep -v "$marker" > "$tmp" || true
+printf '%s\n' "$crontab_out" \
+  | grep -v "$marker" \
+  | grep -v "$legacy_entry" > "$tmp" || true
 printf '%s\n' "$entry" >> "$tmp"
 crontab "$tmp"
 rm -f "$tmp"
