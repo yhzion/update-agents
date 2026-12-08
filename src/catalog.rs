@@ -748,7 +748,7 @@ fn scan_ps_table(out: &[u8], truncated: bool, own_uid: u32, patterns: &[String])
     None
 }
 
-/// Linux implementation: `/proc/<pid>/cmdline` walk, unchanged.
+/// Linux implementation: `/proc/<pid>/cmdline` walk.
 #[cfg(not(target_os = "macos"))]
 fn check_process_absent_procfs(patterns: &[String]) -> Option<String> {
     let own_uid = match fs::metadata("/proc/self") {
@@ -790,40 +790,59 @@ fn check_process_absent_procfs(patterns: &[String]) -> Option<String> {
                 ));
             }
         };
-        if cmdline.is_empty() {
+        if cmdline.joined.is_empty() {
             continue; // kernel thread or zombie
         }
         if patterns
             .iter()
-            .all(|pattern| cmdline.contains(pattern.as_str()))
+            .all(|pattern| cmdline.joined.contains(pattern.as_str()))
         {
             return Some(format!(
                 "process_absent: live process {pid} matches [{}]",
                 patterns.join(", ")
             ));
         }
+        if cmdline.truncated {
+            // The pattern may sit past the cap: a retained prefix cannot prove
+            // absence, so fail closed instead of reporting the tool safe.
+            return Some(format!(
+                "process_absent: command line of own process {pid} truncated at {CMDLINE_CAP} bytes"
+            ));
+        }
     }
     None
 }
 
+/// A command line rendered for pattern matching, plus whether the read
+/// stopped at `CMDLINE_CAP` with bytes still unread.
+struct Cmdline {
+    joined: String,
+    truncated: bool,
+}
+
 /// /proc/<pid>/cmdline is NUL-separated argv; render args space-joined so
-/// configured literals match within a single argument.
+/// configured literals match within a single argument. Reads at most
+/// `CMDLINE_CAP` bytes and reports only then-truncation: a command line that
+/// ends exactly at the cap is complete.
 #[cfg(not(target_os = "macos"))]
-fn read_cmdline(dir: &Path) -> io::Result<String> {
+fn read_cmdline(dir: &Path) -> io::Result<Cmdline> {
     let mut file = fs::File::open(dir.join("cmdline"))?;
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 4096];
+    let mut truncated = false;
     loop {
         match file.read(&mut chunk)? {
             0 => break,
             n => {
                 let retain = CMDLINE_CAP.saturating_sub(buf.len());
-                if retain > 0 {
-                    buf.extend_from_slice(&chunk[..n.min(retain)]);
-                }
-                if buf.len() >= CMDLINE_CAP {
+                if retain < n {
+                    // Bytes past the cap exist, so the retained prefix is not
+                    // the whole command line. Stop reading the rest.
+                    truncated = true;
+                    buf.extend_from_slice(&chunk[..retain]);
                     break;
                 }
+                buf.extend_from_slice(&chunk[..n]);
             }
         }
     }
@@ -832,7 +851,10 @@ fn read_cmdline(dir: &Path) -> io::Result<String> {
         .filter(|arg| !arg.is_empty())
         .map(|arg| String::from_utf8_lossy(arg).into_owned())
         .collect();
-    Ok(args.join(" "))
+    Ok(Cmdline {
+        joined: args.join(" "),
+        truncated,
+    })
 }
 
 /// Bytes drained from a pipe, plus whether anything past the cap was
@@ -959,6 +981,15 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    /// `process_absent` scans the machine-wide process table, so a live probe
+    /// spawned by one test is visible to every other. Serialize the tests that
+    /// depend on that shared state.
+    static PROCESS_TABLE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock_process_table() -> std::sync::MutexGuard<'static, ()> {
+        PROCESS_TABLE.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     struct TempDir(PathBuf);
 
@@ -1195,6 +1226,7 @@ mod tests {
 
     #[test]
     fn process_absent_without_match_is_safe() {
+        let _process_table = lock_process_table();
         let dir = TempDir::new("proc").expect("temp dir");
         let exe = fake_exe(dir.path(), "bin");
         let mut def = descriptor_json("p", &exe);
@@ -1206,6 +1238,69 @@ mod tests {
         assert!(
             matches!(specs[0].preflight, Preflight::Ready),
             "no matching process must not block"
+        );
+    }
+
+    /// A command line longer than `CMDLINE_CAP` cannot be inspected in full,
+    /// so a pattern that appears only past the cap must still block. Before
+    /// #46 the retained prefix was matched and the check reported ready.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn process_absent_fails_closed_when_cmdline_exceeds_the_cap() {
+        let _process_table = lock_process_table();
+        const EARLY: &str = "update-agents-catalog-early-6c1f0a";
+        const LATE: &str = "update-agents-catalog-late-6c1f0a";
+
+        /// Reaps the probe on drop so a failed assertion cannot leak a
+        /// spinning shell child.
+        struct ProbeChild(std::process::Child);
+        impl Drop for ProbeChild {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let padding = "p".repeat(CMDLINE_CAP + 4096);
+        let child = ProbeChild(
+            Command::new("/bin/sh")
+                .args(["-c", "while :; do sleep 1; done", EARLY, &padding, LATE])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn probe child"),
+        );
+        let pid = child.0.id();
+
+        // Both markers must be visible in /proc/<pid>/cmdline before matching,
+        // so the assertions cannot race the fork/exec pair.
+        let cmdline = PathBuf::from(format!("/proc/{pid}/cmdline"));
+        let published = |bytes: &[u8]| {
+            [EARLY.as_bytes(), LATE.as_bytes()]
+                .iter()
+                .all(|marker| bytes.windows(marker.len()).any(|window| window == *marker))
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !fs::read(&cmdline).is_ok_and(|bytes| published(&bytes)) {
+            assert!(
+                Instant::now() < deadline,
+                "probe child never published argv"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let early = check_process_absent(&[EARLY.to_string()]).expect("early pattern blocks");
+        assert!(
+            early.contains(&format!("live process {pid}")),
+            "reason: {early}"
+        );
+
+        let late = check_process_absent(&[LATE.to_string()])
+            .expect("a pattern past the cap must fail closed");
+        assert!(
+            late.contains("truncated") && late.contains(&format!("own process {pid}")),
+            "reason: {late}"
         );
     }
 
@@ -1456,6 +1551,7 @@ mod tests {
 
     #[test]
     fn process_absent_blocks_on_live_matching_process() {
+        let _process_table = lock_process_table();
         let dir = TempDir::new("proc-live").expect("temp dir");
         let exe = fake_exe(dir.path(), "bin");
         let token = format!(
