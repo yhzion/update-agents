@@ -654,10 +654,21 @@ fn stat_state_and_pgrp(stat: &[u8]) -> Option<(char, i32)> {
 
 /// True while the process group `pgid` still has a live member. Exited
 /// processes lingering as unreaped zombies do not count: they are already
-/// dead. The scan reads /proc; when /proc cannot be consulted at all the
-/// group is reported alive so callers fall back to the full time-bounded
-/// grace instead of escalating early.
+/// dead. Linux reads /proc; macOS (no /proc) parses `ps -axo pgid=,stat=`.
+/// When neither can be consulted the group is reported alive so callers
+/// fall back to the full time-bounded grace instead of escalating early.
 fn group_alive(pgid: i32) -> bool {
+    if cfg!(target_os = "macos") {
+        return group_alive_ps(pgid);
+    }
+    if cfg!(not(target_os = "macos")) {
+        return group_alive_proc(pgid);
+    }
+    true
+}
+
+/// /proc-backed group liveness for Linux.
+fn group_alive_proc(pgid: i32) -> bool {
     let Ok(entries) = fs::read_dir("/proc") else {
         return true;
     };
@@ -677,6 +688,43 @@ fn group_alive(pgid: i32) -> bool {
         }
     }
     scanned == 0
+}
+
+/// `ps`-backed group liveness for macOS. A failed `ps` invocation reports
+/// the group alive so terminate() keeps the full time-bounded grace.
+fn group_alive_ps(pgid: i32) -> bool {
+    let output = std::process::Command::new("ps")
+        .args(["-axo", "pgid=,stat="])
+        .output();
+    let Ok(output) = output else {
+        return true;
+    };
+    if !output.status.success() {
+        return true;
+    }
+    ps_group_has_live_member(&String::from_utf8_lossy(&output.stdout), pgid).unwrap_or(true)
+}
+
+/// Parses `ps -axo pgid=,stat=` output. Each line is `pgid<space>state`
+/// (e.g. `123 SU+`); zombies (state `Z`) are already dead and do not count
+/// as alive. Returns None when no line parsed: an empty or unreadable
+/// listing cannot prove the group dead, so the caller keeps the grace.
+fn ps_group_has_live_member(text: &str, pgid: i32) -> Option<bool> {
+    let mut scanned = 0usize;
+    for line in text.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        let (Some(pgrp), Some(state)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        let Ok(pgrp) = pgrp.parse::<i32>() else {
+            continue;
+        };
+        scanned += 1;
+        if pgrp == pgid && !state.starts_with('Z') {
+            return Some(true);
+        }
+    }
+    (scanned > 0).then_some(false)
 }
 
 fn build_command(cmd: &CommandSpec, out: &File) -> io::Result<Command> {
@@ -1282,35 +1330,60 @@ mod tests {
     }
 
     /// True while any process on the system has `marker` in its argv.
+    /// Linux reads /proc/<pid>/cmdline; macOS parses `ps -axo command=`.
     fn argv_alive(marker: &str) -> bool {
-        let Ok(entries) = fs::read_dir("/proc") else {
+        if !cfg!(target_os = "macos") {
+            let Ok(entries) = fs::read_dir("/proc") else {
+                return false;
+            };
+            for entry in entries.flatten() {
+                let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
+                if !name.bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                let Ok(bytes) = fs::read(entry.path().join("cmdline")) else {
+                    continue;
+                };
+                let cmdline = String::from_utf8_lossy(&bytes).replace('\0', " ");
+                if cmdline.contains(marker) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        let Ok(output) = std::process::Command::new("ps")
+            .arg("-axo")
+            .arg("command=")
+            .output()
+        else {
             return false;
         };
-        for entry in entries.flatten() {
-            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-                continue;
-            };
-            if !name.bytes().all(|b| b.is_ascii_digit()) {
-                continue;
-            }
-            let Ok(bytes) = fs::read(entry.path().join("cmdline")) else {
-                continue;
-            };
-            let cmdline = String::from_utf8_lossy(&bytes).replace('\0', " ");
-            if cmdline.contains(marker) {
-                return true;
-            }
-        }
-        false
+        String::from_utf8_lossy(&output.stdout).contains(marker)
     }
 
     /// True while `pid` still names a live (non-zombie) process: the exact
     /// condition cancellation must guarantee for group survivors.
+    /// Linux reads /proc; macOS checks the pid's state via `ps`.
     fn pid_alive(pid: i32) -> bool {
-        match fs::read(format!("/proc/{pid}/stat")) {
-            Ok(stat) => matches!(stat_state_and_pgrp(&stat), Some((state, _)) if state != 'Z'),
-            Err(_) => false,
+        if !cfg!(target_os = "macos") {
+            return match fs::read(format!("/proc/{pid}/stat")) {
+                Ok(stat) => matches!(stat_state_and_pgrp(&stat), Some((state, _)) if state != 'Z'),
+                Err(_) => false,
+            };
         }
+        let Ok(output) = std::process::Command::new("ps")
+            .arg("-o")
+            .arg("stat=")
+            .arg("-p")
+            .arg(pid.to_string())
+            .output()
+        else {
+            return false;
+        };
+        let state = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        !state.is_empty() && !state.starts_with('Z')
     }
 
     #[test]
@@ -1717,6 +1790,86 @@ mod tests {
             wait_until(Duration::from_secs(5), || !pid_alive(survivor)),
             "grandchild that ignored TERM must not survive cancellation (pid {survivor})"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Regression (issue #7): `ps -axo pgid=,stat=` parsing must tell a live
+    /// group member from an exited-but-unreaped zombie and ignore unrelated
+    /// groups, so terminate() escalates as soon as the group is really dead.
+    #[test]
+    fn ps_group_liveness_distinguishes_zombies_and_other_groups() {
+        assert_eq!(
+            ps_group_has_live_member("123 SU+\n456 Z+\n", 123),
+            Some(true)
+        );
+        assert_eq!(
+            ps_group_has_live_member("123 SU+\n456 Z+\n", 456),
+            Some(false),
+            "an exited-but-unreaped zombie is not alive"
+        );
+        assert_eq!(
+            ps_group_has_live_member("123 SU+\n456 Z+\n", 789),
+            Some(false)
+        );
+        assert_eq!(
+            ps_group_has_live_member("", 123),
+            None,
+            "an empty ps listing cannot prove anything"
+        );
+    }
+
+    /// Regression (issue #7): a child that dies on SIGTERM must not burn the
+    /// TERM grace on macOS: the engine polls real group liveness instead of
+    /// assuming the group is alive because /proc is absent. The bound is
+    /// far below the 5s grace a constant `true` would force.
+    #[test]
+    fn terminate_returns_promptly_once_group_is_dead() {
+        let dir = temp_dir("promptterm");
+        let log = dir.join("promptterm.log");
+        let cancel = Arc::new(AtomicBool::new(false));
+        // Leader exits immediately on TERM; the group is empty afterwards.
+        let command = cmd("/bin/sh", &["-c", "sleep 60"]);
+        let trigger = cancel.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            trigger.store(true, Ordering::Relaxed);
+        });
+        let began = Instant::now();
+        let end = run_phase(&command, Duration::from_secs(60), &cancel, &log).unwrap();
+        assert!(matches!(end, PhaseEnd::Cancelled));
+        let elapsed = began.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "terminating a TERM-compliant child must not burn the grace ({elapsed:?})"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Regression (issue #7): a timed-out child that honours SIGTERM must
+    /// end the run within about the timeout, not timeout + 10s of grace.
+    #[test]
+    fn timeout_run_finishes_near_timeout_on_term_compliant_child() {
+        let dir = temp_dir("neartimeout");
+        let specs = vec![spec("sleepy", "nres", "sleep 8888887")];
+        let began = Instant::now();
+        let mut handle = start(
+            specs,
+            RunOptions {
+                jobs: 1,
+                timeout: Duration::from_secs(1),
+                run_dir: dir.join("run"),
+            },
+        )
+        .unwrap();
+        handle.wait().unwrap();
+        let elapsed = began.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "a TERM-compliant child must not add the 10s grace ({elapsed:?})"
+        );
+        let state = lock_state(&handle.state);
+        assert_eq!(state.jobs[0].status, Status::TimedOut);
+        drop(state);
         let _ = fs::remove_dir_all(&dir);
     }
 
