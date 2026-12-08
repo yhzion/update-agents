@@ -16,15 +16,16 @@
 
 use std::collections::HashMap;
 use std::env;
-use std::ffi::OsStr;
+use std::ffi::{CString, OsStr};
 use std::fs;
 use std::io::{self, Read};
+use std::os::unix::ffi::OsStrExt;
 #[cfg(not(target_os = "macos"))]
 use std::os::unix::fs::MetadataExt;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::thread::{self, JoinHandle};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -41,7 +42,15 @@ const GIT_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 const GIT_CHECK_POLL: Duration = Duration::from_millis(10);
 const GIT_STDOUT_CAP: usize = 64 * 1024;
 const GIT_STDERR_CAP: usize = 4 * 1024;
+#[cfg(not(target_os = "macos"))]
 const CMDLINE_CAP: usize = 64 * 1024;
+/// Bound for the whole `ps` process table on macOS. Real tables run to a few
+/// hundred KiB; a table larger than this is reported as truncated and the
+/// check fails closed instead of silently scanning a prefix.
+#[cfg(any(target_os = "macos", test))]
+const PS_OUTPUT_CAP: usize = 16 * 1024 * 1024;
+#[cfg(target_os = "macos")]
+const PS_STDERR_CAP: usize = 4 * 1024;
 /// Longest fragment of command output quoted inside a reason string.
 const REASON_CAP: usize = 240;
 
@@ -402,9 +411,20 @@ fn program_search_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+/// Executable in the sense of `access(2)` with `X_OK`, which is what the
+/// engine's spawn will be held to: the permission class of the current
+/// user decides, not "any exec bit is set". A file that is executable only
+/// for another class resolves here and then fails to start, so it is not
+/// reported as found. Directories are searchable, never runnable, so they
+/// never qualify.
 fn is_executable_file(path: &Path) -> bool {
     match fs::metadata(path) {
-        Ok(md) => md.is_file() && md.permissions().mode() & 0o111 != 0,
+        Ok(md) if md.is_file() => {}
+        _ => return false,
+    }
+    match CString::new(path.as_os_str().as_bytes()) {
+        // A path with an interior NUL cannot name a file.
+        Ok(path) => unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 },
         Err(_) => false,
     }
 }
@@ -547,12 +567,13 @@ fn check_git_clean(path: &Path) -> Option<String> {
             Ok(None) => thread::sleep(GIT_CHECK_POLL),
             Err(e) => {
                 let _ = child.kill();
+                let _ = child.wait();
                 break Err(format!("cannot wait for git: {e}"));
             }
         }
     };
 
-    let out = match join_bytes(stdout, "git status output") {
+    let out = match join_bytes(stdout, deadline, "git status output") {
         Ok(bytes) => bytes,
         Err(reason) => return Some(format!("git_clean: {reason}")),
     };
@@ -560,7 +581,7 @@ fn check_git_clean(path: &Path) -> Option<String> {
     match status {
         Err(reason) => Some(format!("git_clean: {reason}")),
         Ok(status) if !status.success() => {
-            let detail = join_bytes(stderr, "git status errors")
+            let detail = join_bytes(stderr, deadline, "git status errors")
                 .ok()
                 .map(|bytes| one_line(&bytes))
                 .unwrap_or_default();
@@ -601,15 +622,16 @@ fn check_process_absent(patterns: &[String]) -> Option<String> {
 }
 
 /// macOS has no `/proc`; the process table comes from
-/// `ps -axo pid=,uid=,command=`. Output lines look like
-/// `  1234   501 /bin/launchd ...`: a pid and uid followed by the full command
-/// line, separated by padding spaces. Lines without two numeric fields cannot
-/// name an own process and are skipped; spawn, wait, and read failures fail
-/// closed, like the Linux `/proc` path.
+/// `ps -axww -o pid=,uid=,command=` (`ww`: never clip command lines to a
+/// terminal width). Output lines look like `  1234   501 /bin/launchd ...`:
+/// a right-aligned pid and uid followed by the full command line, separated
+/// by runs of padding spaces. Lines without two numeric fields cannot name
+/// an own process and are skipped; spawn, wait, read and truncation failures
+/// fail closed, like the Linux `/proc` path.
 #[cfg(target_os = "macos")]
 fn check_process_absent_ps(patterns: &[String]) -> Option<String> {
     let mut child = match Command::new("ps")
-        .args(["-axo", "pid=,uid=,command="])
+        .args(["-axww", "-o", "pid=,uid=,command="])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -619,8 +641,8 @@ fn check_process_absent_ps(patterns: &[String]) -> Option<String> {
         Err(e) => return Some(format!("process_absent: cannot run ps: {e}")),
     };
 
-    let stdout = bounded_read(child.stdout.take(), CMDLINE_CAP);
-    let stderr = bounded_read(child.stderr.take(), CMDLINE_CAP);
+    let stdout = bounded_read(child.stdout.take(), PS_OUTPUT_CAP);
+    let stderr = bounded_read(child.stderr.take(), PS_STDERR_CAP);
 
     let deadline = Instant::now() + GIT_CHECK_TIMEOUT;
     let status = loop {
@@ -634,13 +656,14 @@ fn check_process_absent_ps(patterns: &[String]) -> Option<String> {
             Ok(None) => thread::sleep(GIT_CHECK_POLL),
             Err(e) => {
                 let _ = child.kill();
+                let _ = child.wait();
                 break Err(format!("cannot wait for ps: {e}"));
             }
         }
     };
 
-    let out = match join_bytes(stdout, "ps output") {
-        Ok(bytes) => bytes,
+    let out = match join_captured(stdout, deadline, "ps output") {
+        Ok(captured) => captured,
         Err(reason) => return Some(format!("process_absent: {reason}")),
     };
 
@@ -649,7 +672,7 @@ fn check_process_absent_ps(patterns: &[String]) -> Option<String> {
         Ok(status) => status,
     };
     if !status.success() {
-        let detail = join_bytes(stderr, "ps errors")
+        let detail = join_bytes(stderr, deadline, "ps errors")
             .ok()
             .map(|bytes| one_line(&bytes))
             .unwrap_or_default();
@@ -667,31 +690,51 @@ fn check_process_absent_ps(patterns: &[String]) -> Option<String> {
     }
 
     let own_uid = unsafe { libc::getuid() };
-    for line in String::from_utf8_lossy(&out).lines() {
-        let mut fields = line.trim_start().splitn(3, char::is_whitespace);
-        let pid: u32 = match fields.next().and_then(|field| field.parse().ok()) {
-            Some(pid) => pid,
-            // Not a process line: skip rather than fail on unrelated text.
-            None => continue,
-        };
-        let uid: u32 = match fields.next().and_then(|field| field.parse().ok()) {
-            Some(uid) => uid,
-            None => continue,
+    scan_ps_table(&out.bytes, out.truncated, own_uid, patterns)
+}
+
+/// One `ps -o pid=,uid=,command=` line split into pid, uid and the command
+/// line. Columns are right-aligned, so any run of whitespace separates the
+/// fields. `None` means the line is not a process line; a command of `None`
+/// means the line names a process but carries no command text.
+#[cfg(any(target_os = "macos", test))]
+fn parse_ps_line(line: &str) -> Option<(u32, u32, Option<&str>)> {
+    let rest = line.trim_start();
+    let (pid, rest) = rest.split_once(char::is_whitespace)?;
+    let pid: u32 = pid.parse().ok()?;
+    let rest = rest.trim_start();
+    let (uid, cmdline) = match rest.split_once(char::is_whitespace) {
+        Some((uid, cmdline)) => (uid, Some(cmdline.trim_start())),
+        None => (rest, None),
+    };
+    let uid: u32 = uid.parse().ok()?;
+    Some((pid, uid, cmdline.filter(|c| !c.is_empty())))
+}
+
+/// Scans a captured `ps` table for an own-user process whose command line
+/// contains every pattern. A truncated table cannot prove absence, and an
+/// own process line without command text cannot be inspected: both fail
+/// closed.
+#[cfg(any(target_os = "macos", test))]
+fn scan_ps_table(out: &[u8], truncated: bool, own_uid: u32, patterns: &[String]) -> Option<String> {
+    if truncated {
+        return Some(format!(
+            "process_absent: process table truncated at {PS_OUTPUT_CAP} bytes"
+        ));
+    }
+    for line in String::from_utf8_lossy(out).lines() {
+        // Not a process line: skip rather than fail on unrelated text.
+        let Some((pid, uid, cmdline)) = parse_ps_line(line) else {
+            continue;
         };
         if uid != own_uid {
             continue;
         }
-        let cmdline = match fields.next() {
-            Some(cmdline) => cmdline,
-            None => {
-                return Some(format!(
-                    "process_absent: cannot read command line of own process {pid}"
-                ));
-            }
+        let Some(cmdline) = cmdline else {
+            return Some(format!(
+                "process_absent: cannot read command line of own process {pid}"
+            ));
         };
-        if cmdline.is_empty() {
-            continue;
-        }
         if patterns
             .iter()
             .all(|pattern| cmdline.contains(pattern.as_str()))
@@ -792,42 +835,93 @@ fn read_cmdline(dir: &Path) -> io::Result<String> {
     Ok(args.join(" "))
 }
 
+/// Bytes drained from a pipe, plus whether anything past the cap was
+/// discarded.
+struct Captured {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
 /// Drain a pipe on a helper thread, retaining at most `cap` bytes so a huge
-/// output can never balloon memory or deadlock the writer.
-fn bounded_read<R>(stream: Option<R>, cap: usize) -> JoinHandle<io::Result<Vec<u8>>>
+/// output can never balloon memory or deadlock the writer. Discarding bytes
+/// past the cap is reported through `Captured::truncated`. The result goes
+/// through a channel rather than the thread's handle so the caller can wait
+/// with a deadline: a grandchild that inherited the pipe keeps it open
+/// forever, and a plain `join()` would hang the loader with it.
+fn bounded_read<R>(stream: Option<R>, cap: usize) -> Receiver<io::Result<Captured>>
 where
     R: Read + Send + 'static,
 {
+    let (tx, rx) = mpsc::channel();
+    // The handle is dropped on purpose: the reader is awaited through `rx`
+    // with a deadline, and is left to finish on its own past that.
     thread::spawn(move || {
-        let mut stream = match stream {
-            Some(stream) => stream,
-            None => return Ok(Vec::new()),
-        };
-        let mut buf = Vec::with_capacity(8192.min(cap));
-        let mut chunk = [0u8; 8192];
-        loop {
-            match stream.read(&mut chunk) {
-                Ok(0) => return Ok(buf),
-                Ok(n) => {
-                    let retain = cap.saturating_sub(buf.len());
-                    if retain > 0 {
-                        buf.extend_from_slice(&chunk[..n.min(retain)]);
-                    }
-                    // Keep draining past the cap so the writer never blocks.
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            }
-        }
-    })
+        let _ = tx.send(drain(stream, cap));
+    });
+    rx
 }
 
-fn join_bytes(handle: JoinHandle<io::Result<Vec<u8>>>, what: &str) -> Result<Vec<u8>, String> {
-    match handle.join() {
-        Ok(Ok(bytes)) => Ok(bytes),
-        Ok(Err(e)) => Err(format!("cannot read {what}: {e}")),
-        Err(_) => Err(format!("{what} reader failed")),
+/// Read `stream` to EOF, keeping at most `cap` bytes.
+fn drain<R>(stream: Option<R>, cap: usize) -> io::Result<Captured>
+where
+    R: Read,
+{
+    let mut captured = Captured {
+        bytes: Vec::new(),
+        truncated: false,
+    };
+    let mut stream = match stream {
+        Some(stream) => stream,
+        None => return Ok(captured),
+    };
+    captured.bytes.reserve(8192.min(cap));
+    let mut chunk = [0u8; 8192];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => return Ok(captured),
+            Ok(n) => {
+                let retain = cap.saturating_sub(captured.bytes.len());
+                if n > retain {
+                    captured.truncated = true;
+                }
+                if retain > 0 {
+                    captured.bytes.extend_from_slice(&chunk[..n.min(retain)]);
+                }
+                // Keep draining past the cap so the writer never blocks.
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
     }
+}
+
+/// Wait for a reader's result until `deadline`. A reader still draining by
+/// then is abandoned: it keeps draining in the background, and the check
+/// fails closed instead of hanging.
+fn join_captured(
+    reader: Receiver<io::Result<Captured>>,
+    deadline: Instant,
+    what: &str,
+) -> Result<Captured, String> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(format!("{what} reader timed out"));
+    }
+    match reader.recv_timeout(remaining) {
+        Ok(Ok(captured)) => Ok(captured),
+        Ok(Err(e)) => Err(format!("cannot read {what}: {e}")),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(format!("{what} reader timed out")),
+        // The reader thread panicked before sending.
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(format!("{what} reader failed")),
+    }
+}
+
+fn join_bytes(
+    reader: Receiver<io::Result<Captured>>,
+    deadline: Instant,
+    what: &str,
+) -> Result<Vec<u8>, String> {
+    join_captured(reader, deadline, what).map(|captured| captured.bytes)
 }
 
 fn exit_text(code: Option<i32>) -> String {
@@ -1234,5 +1328,300 @@ mod tests {
         let specs = load_from(Some(builtin.path()), Some(absent.as_path()))
             .expect("missing user dir is allowed");
         assert_eq!(specs.len(), 1);
+    }
+
+    /// `ps` right-aligns its numeric columns, so the padding between them is
+    /// a run of spaces. A split that treats every space as a separator reads
+    /// an empty uid and skips the line, which made every check pass (#2).
+    #[test]
+    fn ps_line_parsing_tolerates_padded_columns() {
+        // The exact shape reported in #2.
+        assert_eq!(
+            parse_ps_line("    133          0 launchd"),
+            Some((133, 0, Some("launchd")))
+        );
+        // Inner whitespace of the command line is preserved verbatim.
+        assert_eq!(
+            parse_ps_line("  1234   501 /bin/sh -c 'echo  two  spaces'"),
+            Some((1234, 501, Some("/bin/sh -c 'echo  two  spaces'")))
+        );
+        // Not process lines.
+        assert_eq!(parse_ps_line(""), None);
+        assert_eq!(parse_ps_line("   "), None);
+        assert_eq!(parse_ps_line("PID UID COMMAND"), None);
+        assert_eq!(parse_ps_line("  12 abc /bin/ls"), None);
+        // A process line that carries no command text.
+        assert_eq!(parse_ps_line("  12   501"), Some((12, 501, None)));
+        assert_eq!(parse_ps_line("  12   501   "), Some((12, 501, None)));
+    }
+
+    #[test]
+    fn ps_table_scan_matches_own_process_only() {
+        let patterns = vec!["opencodex".to_string(), "start".to_string()];
+        let table =
+            "    1      0 launchd\n  222      0 sudo opencodex start\n  333    501 /bin/zsh\n";
+        // Another user's matching process is not ours.
+        assert_eq!(scan_ps_table(table.as_bytes(), false, 501, &patterns), None);
+        let reason = scan_ps_table(table.as_bytes(), false, 0, &patterns)
+            .expect("a matching own process blocks");
+        assert!(
+            reason.contains("live process 222 matches [opencodex, start]"),
+            "reason: {reason}"
+        );
+    }
+
+    #[test]
+    fn ps_table_scan_fails_closed_on_truncation_or_missing_command() {
+        let patterns = vec!["never-matches".to_string()];
+        let table = b"    1      0 launchd\n";
+        // A truncated table cannot prove absence, even with no match in the
+        // retained prefix.
+        let reason = scan_ps_table(table, true, 501, &patterns).expect("a truncated table blocks");
+        assert!(
+            reason.contains("process table truncated"),
+            "reason: {reason}"
+        );
+        // An own process without command text cannot be inspected.
+        let reason = scan_ps_table(b"  444   501\n", false, 501, &patterns)
+            .expect("an own process without a command line blocks");
+        assert!(
+            reason.contains("cannot read command line of own process 444"),
+            "reason: {reason}"
+        );
+        // Another user's blank line is not ours to inspect.
+        assert_eq!(scan_ps_table(b"  444     0\n", false, 501, &patterns), None);
+    }
+
+    #[test]
+    fn bounded_read_reports_truncation() {
+        let deadline = || Instant::now() + Duration::from_secs(5);
+        let captured = join_captured(
+            bounded_read(Some(io::Cursor::new(vec![b'x'; 100])), 40),
+            deadline(),
+            "stream",
+        )
+        .expect("read succeeds");
+        assert!(captured.truncated, "bytes past the cap were discarded");
+        assert_eq!(captured.bytes.len(), 40);
+
+        // Exactly at the cap is complete, not truncated.
+        let captured = join_captured(
+            bounded_read(Some(io::Cursor::new(vec![b'x'; 100])), 100),
+            deadline(),
+            "stream",
+        )
+        .expect("read succeeds");
+        assert!(!captured.truncated);
+        assert_eq!(captured.bytes.len(), 100);
+
+        // Output far larger than the read chunk is drained without
+        // ballooning the buffer, and the writer is never blocked.
+        let captured = join_captured(
+            bounded_read(Some(io::Cursor::new(vec![b'y'; 200_000])), 1000),
+            deadline(),
+            "stream",
+        )
+        .expect("read succeeds");
+        assert!(captured.truncated);
+        assert_eq!(captured.bytes.len(), 1000);
+
+        // A missing pipe reads as empty output.
+        let captured = join_captured(bounded_read(None::<io::Empty>, 16), deadline(), "stream")
+            .expect("no stream is not an error");
+        assert!(!captured.truncated);
+        assert!(captured.bytes.is_empty());
+    }
+
+    /// A descriptor whose only check looks for `token` in a command line.
+    fn write_process_absent_spec(dir: &Path, exe: &str, token: &str) {
+        let mut def = descriptor_json("live", exe);
+        def["checks"] =
+            serde_json::json!([{"kind": "process_absent", "cmdline_contains": [token]}]);
+        write_file(dir, "live.json", &def.to_string());
+    }
+
+    /// Spawns `/bin/sh -c "sleep 20; sleep 20 # <token>"`, so the token sits
+    /// in the shell's own argv. Two commands keep the shell alive as the
+    /// parent; a single one would be exec'd away and the token with it.
+    fn spawn_live_probe(token: &str) -> std::process::Child {
+        Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("sleep 20; sleep 20 # {token}"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn probe")
+    }
+
+    #[test]
+    fn process_absent_blocks_on_live_matching_process() {
+        let dir = TempDir::new("proc-live").expect("temp dir");
+        let exe = fake_exe(dir.path(), "bin");
+        let token = format!(
+            "update-agents-catalog-live-probe-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        write_process_absent_spec(dir.path(), &exe, &token);
+
+        // Before the probe exists nothing matches, so the tool is ready.
+        let specs = load(Some(dir.path())).expect("load");
+        assert!(
+            matches!(specs[0].preflight, Preflight::Ready),
+            "no matching process must not block: {:?}",
+            specs[0].preflight
+        );
+
+        let mut child = spawn_live_probe(&token);
+        // `spawn` returns once the shell has exec'd, so its argv is already
+        // in the process table; retry only against scheduler jitter.
+        let mut reason = None;
+        for _ in 0..20 {
+            let specs = load(Some(dir.path())).expect("load");
+            if let Preflight::Blocked(found) = &specs[0].preflight {
+                reason = Some(found.clone());
+                break;
+            }
+            assert!(
+                child.try_wait().expect("probe alive").is_none(),
+                "probe exited before the catalogue saw it"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        let reason = reason.expect("a live matching process must block");
+        assert!(
+            reason.contains("live process") && reason.contains(&token),
+            "reason must name the live process: {reason}"
+        );
+    }
+
+    /// Execute permission is judged for the current user, the way
+    /// `access(X_OK)` and a later `spawn` judge it, not by "some exec bit
+    /// is set" (#14). The owner of a `0o010` file cannot run it.
+    #[test]
+    fn exec_bit_of_another_permission_class_is_not_executable() {
+        let dir = TempDir::new("exec-class").expect("temp dir");
+        let path = dir.path().join("tool");
+        fs::write(&path, "#!/bin/sh\nexit 0\n").expect("write test exe");
+
+        // Only "others" may execute: not the owner.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o010)).expect("chmod 0o010");
+        assert!(
+            !is_executable_file(&path),
+            "an exec bit outside the caller's permission class must not count"
+        );
+        assert!(
+            matches!(
+                resolve_program(path.to_str().expect("utf8 temp path")),
+                Ok(None)
+            ),
+            "such a file must be reported as not found"
+        );
+
+        // The owner's own exec bit counts.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o100)).expect("chmod 0o100");
+        assert!(is_executable_file(&path));
+
+        // A directory is searchable, which `access(X_OK)` reports as true,
+        // but it is not a program.
+        assert!(!is_executable_file(dir.path()));
+    }
+
+    /// `join_captured` gives up on a reader that is still blocked at the
+    /// deadline instead of hanging, and reports it as a failure (#14).
+    #[test]
+    fn join_captured_abandons_a_reader_past_its_deadline() {
+        // A socket pair with the peer kept open never reaches EOF.
+        let (reader, peer) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+        let started = Instant::now();
+        let result = join_captured(
+            bounded_read(Some(reader), 64),
+            started + Duration::from_millis(150),
+            "held pipe",
+        );
+        match result {
+            Err(reason) => assert!(
+                reason.contains("held pipe reader timed out"),
+                "reason: {reason}"
+            ),
+            Ok(_) => panic!("a held pipe must hit the deadline, got a result"),
+        }
+        let waited = started.elapsed();
+        assert!(
+            waited < Duration::from_secs(5),
+            "join must stop at the deadline, waited {waited:?}"
+        );
+        // Release the abandoned reader so its thread exits with the test.
+        drop(peer);
+    }
+
+    /// A reader that finishes in time still delivers its bytes through the
+    /// channel.
+    #[test]
+    fn join_captured_delivers_finished_readers() {
+        let captured = join_captured(
+            bounded_read(Some(io::Cursor::new(b"payload".to_vec())), 64),
+            Instant::now() + Duration::from_secs(5),
+            "stream",
+        )
+        .expect("a finished reader delivers");
+        assert_eq!(captured.bytes, b"payload");
+        assert!(!captured.truncated);
+    }
+
+    /// The real shape of #14: `git` (here `/bin/sh`) exits, but a grandchild
+    /// it spawned inherited the piped stdout and stays alive. The child is
+    /// reaped, the pipe never reaches EOF, and the reader join must still
+    /// return at its deadline instead of hanging the loader forever.
+    #[test]
+    fn reader_join_survives_a_grandchild_holding_the_pipe() {
+        let dir = TempDir::new("held-pipe").expect("temp dir");
+        let pid_file = dir.path().join("grandchild.pid");
+        let script = format!("sleep 30 &\necho $! > '{}'\n", pid_file.display());
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            // The grandchild inherits stdout and outlives the shell.
+            .arg(&script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn shell");
+        let stdout = bounded_read(child.stdout.take(), GIT_STDOUT_CAP);
+        let stderr = bounded_read(child.stderr.take(), GIT_STDERR_CAP);
+
+        let started = Instant::now();
+        let status = child.wait().expect("shell exits at once");
+        assert!(status.success(), "shell status: {status}");
+        let grandchild: i32 = fs::read_to_string(&pid_file)
+            .expect("grandchild pid file")
+            .trim()
+            .parse()
+            .expect("grandchild pid");
+        let deadline = started + Duration::from_millis(300);
+        let reason = match join_bytes(stdout, deadline, "git status output") {
+            Err(reason) => reason,
+            Ok(bytes) => panic!(
+                "a held pipe must hit the deadline, got {} bytes",
+                bytes.len()
+            ),
+        };
+        assert_eq!(reason, "git status output reader timed out");
+        // The second reader is past the same deadline already.
+        let reason =
+            join_bytes(stderr, deadline, "git status errors").expect_err("stderr is held open too");
+        assert_eq!(reason, "git status errors reader timed out");
+        let waited = started.elapsed();
+        assert!(
+            waited < Duration::from_secs(5),
+            "both joins must stop at the deadline, waited {waited:?}"
+        );
+
+        // Release the abandoned readers by ending exactly this grandchild,
+        // so their threads exit with the test.
+        unsafe { libc::kill(grandchild, libc::SIGKILL) };
     }
 }
