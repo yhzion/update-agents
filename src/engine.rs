@@ -980,14 +980,14 @@ fn sanitize_terminal(input: &str) -> String {
         match bytes[i] {
             0x1B => {
                 if text_start < i {
-                    out.push_str(&clamped_slice(input, &mut text_start, i));
+                    out.push_str(clamped_slice(input, &mut text_start, i));
                 }
                 i = skip_escape_sequence(bytes, i);
                 text_start = i;
             }
             b'\n' => {
                 if text_start < i {
-                    out.push_str(&clamped_slice(input, &mut text_start, i));
+                    out.push_str(clamped_slice(input, &mut text_start, i));
                 }
                 out.push('\n');
                 i += 1;
@@ -995,7 +995,7 @@ fn sanitize_terminal(input: &str) -> String {
             }
             b'\r' => {
                 if text_start < i {
-                    out.push_str(&clamped_slice(input, &mut text_start, i));
+                    out.push_str(clamped_slice(input, &mut text_start, i));
                 }
                 if bytes.get(i + 1) != Some(&b'\n') {
                     out.push('\n');
@@ -1005,7 +1005,7 @@ fn sanitize_terminal(input: &str) -> String {
             }
             b'\t' => {
                 if text_start < i {
-                    out.push_str(&clamped_slice(input, &mut text_start, i));
+                    out.push_str(clamped_slice(input, &mut text_start, i));
                 }
                 out.push('\t');
                 i += 1;
@@ -1013,7 +1013,7 @@ fn sanitize_terminal(input: &str) -> String {
             }
             0x00..=0x08 | 0x0B | 0x0C | 0x0E..=0x1F | 0x7F => {
                 if text_start < i {
-                    out.push_str(&clamped_slice(input, &mut text_start, i));
+                    out.push_str(clamped_slice(input, &mut text_start, i));
                 }
                 i += 1;
                 text_start = i;
@@ -1023,7 +1023,7 @@ fn sanitize_terminal(input: &str) -> String {
     }
     if text_start < bytes.len() {
         let mut start = text_start;
-        out.push_str(&clamped_slice(input, &mut start, bytes.len()));
+        out.push_str(clamped_slice(input, &mut start, bytes.len()));
     }
     // C1 control characters (U+0080..U+009F) can arrive as valid UTF-8 and
     // survive the byte-level scan above; drop them so 8-bit sequences never
