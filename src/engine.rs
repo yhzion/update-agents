@@ -1268,23 +1268,21 @@ fn write_report(engine: &Engine) -> io::Result<()> {
             exit_code: job.exit_code,
             elapsed_secs: job.elapsed.as_secs_f64(),
             message: job.message.clone(),
-            log: Some(job.log.display().to_string()).filter(|_| job.log.exists()),
-            before_log: Some(
-                engine
+            log: job.log.exists().then(|| job.log.display().to_string()),
+            before_log: {
+                let path = engine
                     .options
                     .run_dir
-                    .join(format!("{component}.before.log")),
-            )
-            .filter(|path| path.exists())
-            .map(|path| path.display().to_string()),
-            after_log: Some(
-                engine
+                    .join(format!("{component}.before.log"));
+                path.exists().then(|| path.display().to_string())
+            },
+            after_log: {
+                let path = engine
                     .options
                     .run_dir
-                    .join(format!("{component}.after.log")),
-            )
-            .filter(|path| path.exists())
-            .map(|path| path.display().to_string()),
+                    .join(format!("{component}.after.log"));
+                path.exists().then(|| path.display().to_string())
+            },
         });
     }
     let report = RunReport {
