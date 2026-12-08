@@ -94,21 +94,23 @@ metadata stale until the next `brew upgrade` reconciles it.
 
 ## Build and install
 
-For a one-step setup — binary, bundled catalogue, and daily background cron
-runs at 10:00, 12:00, 15:00, and 18:00:
+For a one-step setup — the binary, bundled catalogue, and daily cron runs at
+10:00, 12:00, 15:00, and 18:00:
 
 ```bash
 ./scripts/install.sh
 ```
 
-The script replaces any previously installed update-agents cron lines and
-leaves the rest of the crontab untouched. Cron skips scheduled times when the
-machine is off or asleep; missed runs are not replayed. Inspect or remove the
-entries with `crontab -l` / `crontab -e`.
-
-Where `crontab` is absent (Git Bash, bare WSL images) the install still
-succeeds and the script prints the schedule line to add manually, or a
-`schtasks` command on Windows.
+The script installs one canonical binary at `$CARGO_HOME/bin/update-agents`
+(`~/.cargo/bin` by default) and links `~/.local/bin/update-agents` to it,
+replacing a stale regular copy from an older install. It replaces any
+previously installed update-agents cron lines and leaves the rest of the
+crontab untouched. Scheduled runs execute the canonical path in the
+foreground with `--quiet --if-idle`: a successful run prints nothing, and a
+scheduled run that collides with one already holding the run lock exits 0
+instead of failing. Cron skips scheduled times when the machine is off or
+asleep; missed runs are not replayed. Inspect or remove the entries with
+`crontab -l` / `crontab -e`.
 
 Clone the repository and install the binary:
 
@@ -118,9 +120,10 @@ cd update-agents
 cargo install --locked --path .
 ```
 
-Ensure Cargo's binary directory, normally `~/.cargo/bin`, is on your `PATH`.
-Install the bundled catalogue separately; `cargo install` installs only the
-binary:
+The canonical binary lives in Cargo's binary directory, normally
+`~/.cargo/bin`, which must be on `PATH`; the installer also links
+`~/.local/bin/update-agents` to it. Install the bundled catalogue separately;
+`cargo install` installs only the binary:
 
 ```bash
 case "${XDG_DATA_HOME:-}" in
@@ -150,7 +153,10 @@ update-agents self-update
 ```
 
 It downloads the asset for your OS/architecture, verifies its SHA-256 against
-the release's `sha256sums.txt`, and atomically replaces the running executable.
+the release's `sha256sums.txt`, and atomically replaces the running
+executable. The running path is canonicalized first, so invoking the
+`~/.local/bin` symlink still replaces the canonical file every other name —
+cron included — executes.
 Interactive dashboard runs also check for a newer release once a day and ask
 `Update now? [y/N]`; `--plain` and background runs print a one-line notice
 instead. The check is best-effort and never blocks or fails a run.

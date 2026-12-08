@@ -13,7 +13,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -24,6 +24,8 @@ const CHECK_FILE: &str = "update-check.json";
 const CHECK_TTL_SECS: u64 = 24 * 60 * 60;
 const CURL_TIMEOUT_SECS: &str = "8";
 const DOWNLOAD_TIMEOUT_SECS: &str = "120";
+/// Cap for trusting a downloaded binary's `--version` before killing it.
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Parsed `major.minor.patch` release version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -259,33 +261,63 @@ fn replace_executable(exe: &Path, staged: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Run `<path> --version` and require a clean exit.
+/// Run `<path> --version` and require a clean exit within a bounded time.
+///
+/// A downloaded binary can hang: a broken wrapper may wait on a terminal that
+/// never appears, and a stuck loader never returns. `self-update` must not
+/// wedge on that, so the child gets at most five seconds; stdin, stdout and
+/// stderr are all null so unbounded output cannot fill a pipe either.
 ///
 /// A just-written file can briefly answer `ETXTBSY` when another thread
 /// forks in the window where its write descriptor is still shared into the
 /// child; the file is closed by every exec but the snapshot lags. Retrying
 /// only that errno is enough — the descriptor is gone within milliseconds.
 fn verify_binary(path: &Path) -> Result<(), String> {
-    let output =
-        spawn_version(path).map_err(|e| format!("cannot execute {}: {e}", path.display()))?;
-    if !output.status.success() {
-        return Err(format!(
-            "{} --version failed with {}",
-            path.display(),
-            output.status
-        ));
-    }
-    Ok(())
+    verify_binary_with_timeout(path, VERIFY_TIMEOUT)
 }
 
-fn spawn_version(path: &Path) -> std::io::Result<std::process::Output> {
+/// `verify_binary` with an explicit deadline, so tests need not wait 5 s.
+fn verify_binary_with_timeout(path: &Path, timeout: Duration) -> Result<(), String> {
+    let mut child =
+        spawn_version(path).map_err(|e| format!("cannot execute {}: {e}", path.display()))?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => {
+                return Err(format!("{} --version failed with {status}", path.display()));
+            }
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "{} --version did not exit within {} ms",
+                    path.display(),
+                    timeout.as_millis()
+                ));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("cannot wait for {}: {e}", path.display()));
+            }
+        }
+    }
+}
+
+fn spawn_version(path: &Path) -> std::io::Result<std::process::Child> {
     const ATTEMPTS: u32 = 20;
     let mut attempt = 0;
     loop {
         match Command::new(path)
             .arg("--version")
             .stdin(Stdio::null())
-            .output()
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
         {
             Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && attempt < ATTEMPTS => {
                 attempt += 1;
@@ -591,6 +623,22 @@ mod tests {
         let err = verify_binary(&stub(&dir, "bad", "exit 3")).expect_err("nonzero must fail");
         assert!(err.contains("--version failed"), "{err}");
         assert!(verify_binary(&dir.join("missing")).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn verify_binary_gives_up_when_the_binary_hangs() {
+        let dir = scratch("verify-timeout");
+        let slow = stub(&dir, "slow", "sleep 20");
+        let started = Instant::now();
+        let err = verify_binary_with_timeout(&slow, Duration::from_millis(500))
+            .expect_err("a hanging --version must fail");
+        assert!(err.contains("did not exit within"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "timed out only after {:?}",
+            started.elapsed()
+        );
+        assert!(verify_binary(&stub(&dir, "fast", "exit 0")).is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
 
