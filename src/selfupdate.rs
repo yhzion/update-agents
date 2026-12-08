@@ -75,13 +75,16 @@ pub enum Startup {
 struct Cache {
     checked_at: u64,
     latest: String,
-    /// Latest tag already surfaced (or declined), so it is not raised again.
+    /// Tag the user has seen and settled: updated to it, or explicitly
+    /// declined it. A notice merely printed, or an update attempt that
+    /// failed, leaves this untouched so the version is raised again.
     acknowledged_version: String,
 }
 
 /// Startup notice, then an interactive y/N self-update when requested. The
-/// check itself is cached for a day; a declined or already-surfaced version is
-/// not raised again until a newer one appears.
+/// check itself is cached for a day. A version is acknowledged only by a
+/// successful update or an explicit decline; a failed attempt keeps raising
+/// the same tag until one of those happens or a newer release appears.
 pub fn startup_check(interactive: bool) -> Startup {
     let Ok(state) = crate::state_dir() else {
         return Startup::Continue;
@@ -109,7 +112,9 @@ pub fn startup_check(interactive: bool) -> Startup {
         save_cache(&state, &cache);
         return Startup::Continue;
     }
-    cache.acknowledged_version = tag.clone();
+    // `checked_at`/`latest` were refreshed above; persist that alone here so
+    // an early return below still leaves a correct cache. `acknowledged_version`
+    // is written only after the outcome is known (see the branches below).
     save_cache(&state, &cache);
 
     if !interactive {
@@ -129,13 +134,21 @@ pub fn startup_check(interactive: bool) -> Startup {
         println!(
             "update-agents: keeping {current}; update later with `update-agents self-update`."
         );
+        // Explicit decline: this tag is settled until a newer one appears.
+        cache.acknowledged_version = tag.clone();
+        save_cache(&state, &cache);
         return Startup::Continue;
     }
     match run_self_update() {
         Ok(()) => {
+            // Acknowledged only now that the replacement actually succeeded.
+            cache.acknowledged_version = tag.clone();
+            save_cache(&state, &cache);
             println!("update-agents: updated to {tag}; the next run uses the new version.");
             Startup::Updated
         }
+        // A failed attempt acknowledges nothing: the next run raises the
+        // same tag again.
         Err(e) => {
             eprintln!("update-agents: self-update failed: {e}");
             Startup::Continue
@@ -181,10 +194,8 @@ fn install_asset(release: &Value, tag: &str, latest: &Version) -> Result<(), Str
 
     let exe =
         std::env::current_exe().map_err(|e| format!("cannot locate current executable: {e}"))?;
-    let exe = fs::canonicalize(&exe).unwrap_or(exe);
-    let dir = exe
-        .parent()
-        .ok_or_else(|| format!("cannot determine install directory of {}", exe.display()))?;
+    let exe = resolve_install_path(&exe)?;
+    let dir = install_directory(&exe)?;
     let tmp = dir.join(format!(".update-agents.{}.tmp", std::process::id()));
 
     if let Err(e) = curl_file(&url, &tmp) {
@@ -210,6 +221,20 @@ fn install_asset(release: &Value, tag: &str, latest: &Version) -> Result<(), Str
         println!("update-agents: installed v{latest} at {}", exe.display());
     }
     result
+}
+/// The file this executable really is, with every symlink component
+/// resolved. A failure aborts the replacement: renaming onto the unresolved
+/// path could replace the symlink (or write through it) instead of the
+/// installed binary.
+fn resolve_install_path(exe: &Path) -> Result<PathBuf, String> {
+    fs::canonicalize(exe).map_err(|e| format!("cannot resolve {}: {e}", exe.display()))
+}
+
+/// Directory that holds the installed binary; the staged download and the
+/// `.bak` backup live beside it so the final rename stays atomic.
+fn install_directory(exe: &Path) -> Result<&Path, String> {
+    exe.parent()
+        .ok_or_else(|| format!("cannot determine install directory of {}", exe.display()))
 }
 
 fn target_triple() -> Option<&'static str> {
@@ -375,5 +400,39 @@ mod tests {
             Some("def456")
         );
         assert_eq!(checksum_for(sums, "missing"), None);
+    }
+
+    /// Unique scratch directory for tests that touch the file system.
+    fn scratch(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "update-agents-selfupdate-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create scratch dir");
+        dir
+    }
+
+    #[test]
+    fn install_path_resolves_symlinks_and_rejects_missing_files() {
+        let dir = scratch("resolve");
+        let real = dir.join("update-agents");
+        fs::write(&real, "#!/bin/sh\nexit 0\n").expect("write real binary");
+        let link = dir.join("update-agents-link");
+        std::os::unix::fs::symlink(&real, &link).expect("create symlink");
+
+        // Replacing through the link path would touch the link, not the
+        // binary, so the resolved target is what the updater must use.
+        assert_eq!(
+            resolve_install_path(&link).expect("resolve link"),
+            fs::canonicalize(&real).expect("canonical real")
+        );
+        // A path that cannot be resolved aborts instead of falling back to
+        // the unresolved (possibly symlinked) path.
+        assert!(resolve_install_path(&dir.join("missing")).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
