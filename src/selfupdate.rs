@@ -13,7 +13,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -260,12 +260,14 @@ fn replace_executable(exe: &Path, staged: &Path) -> Result<(), String> {
 }
 
 /// Run `<path> --version` and require a clean exit.
+///
+/// A just-written file can briefly answer `ETXTBSY` when another thread
+/// forks in the window where its write descriptor is still shared into the
+/// child; the file is closed by every exec but the snapshot lags. Retrying
+/// only that errno is enough — the descriptor is gone within milliseconds.
 fn verify_binary(path: &Path) -> Result<(), String> {
-    let output = Command::new(path)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("cannot execute {}: {e}", path.display()))?;
+    let output =
+        spawn_version(path).map_err(|e| format!("cannot execute {}: {e}", path.display()))?;
     if !output.status.success() {
         return Err(format!(
             "{} --version failed with {}",
@@ -274,6 +276,24 @@ fn verify_binary(path: &Path) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+fn spawn_version(path: &Path) -> std::io::Result<std::process::Output> {
+    const ATTEMPTS: u32 = 20;
+    let mut attempt = 0;
+    loop {
+        match Command::new(path)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .output()
+        {
+            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && attempt < ATTEMPTS => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            other => return other,
+        }
+    }
 }
 
 /// `<exe>.bak` sits beside the executable so restoring is a same-directory
@@ -571,6 +591,23 @@ mod tests {
         let err = verify_binary(&stub(&dir, "bad", "exit 3")).expect_err("nonzero must fail");
         assert!(err.contains("--version failed"), "{err}");
         assert!(verify_binary(&dir.join("missing")).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_binary_retries_while_a_writer_is_still_attached() {
+        let dir = scratch("busy");
+        let path = stub(&dir, "busy", "exit 0");
+        let held = fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("hold a writer");
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            drop(held);
+        });
+        assert!(verify_binary(&path).is_ok());
+        release.join().expect("release writer");
         let _ = fs::remove_dir_all(&dir);
     }
 
