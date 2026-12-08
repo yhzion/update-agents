@@ -840,7 +840,12 @@ fn print_catalogue(specs: &[ToolSpec], source: &str) {
 /// argv containing newlines or tabs cannot break the one-row-per-line layout.
 fn spec_lines(s: &ToolSpec, width: usize) -> Vec<String> {
     let pad = " ".repeat(width);
-    let mut lines = vec![format!("{:width$}  {}", s.id, one_line(&s.label), width = width)];
+    let mut lines = vec![format!(
+        "{:width$}  {}",
+        s.id,
+        one_line(&s.label),
+        width = width
+    )];
     lines.push(format!(
         "{pad}  update : {} {}",
         one_line(&s.update.program),
