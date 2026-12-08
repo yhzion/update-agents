@@ -43,6 +43,9 @@ const MAX_TAIL_BYTES: usize = 1024 * 1024;
 /// instead of being silently skipped; the catalogue rejects them at load.
 const SCAN_CHUNK: usize = 64 * 1024;
 const MAX_MARKER_BYTES: usize = 4096;
+/// Prefix of the engine's own log header line. Same literal ui uses to keep
+/// internal command text out of overview rows and failure messages.
+const LOG_HEADER_PREFIX: &str = "# update-agents job ";
 
 /// Shared scheduler state handed to every worker thread.
 struct Engine {
@@ -793,7 +796,7 @@ fn write_log_header(path: &Path, spec: &ToolSpec) {
         // failure_contains scan on the engine's own header line.
         let _ = writeln!(
             file,
-            "# update-agents job {} (program {})",
+            "{LOG_HEADER_PREFIX}{} (program {})",
             spec.id, spec.update.program
         );
     }
@@ -805,13 +808,16 @@ fn extract_version(path: &Path, version_line: usize) -> Result<String, String> {
     let bytes = read_bounded(path, MAX_VERSION_BYTES)
         .map_err(|error| format!("output unreadable ({error})"))?;
     let text = String::from_utf8_lossy(&bytes);
+    // Indexing happens on the sanitized line: an escape-only line (or one
+    // that sanitizes to nothing) is not a nonempty output line, so it must
+    // not masquerade as a collected version.
     let line = text
         .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
+        .map(|line| sanitize_terminal(line.trim()))
+        .filter(|line| !line.trim().is_empty())
         .nth(version_line);
     match line {
-        Some(line) => Ok(clip(sanitize_terminal(line), MAX_VERSION_CHARS)),
+        Some(line) => Ok(clip(line, MAX_VERSION_CHARS)),
         None => Err(format!("no nonempty output line at index {version_line}")),
     }
 }
@@ -941,6 +947,10 @@ fn sanitize_terminal(input: &str) -> String {
         let mut start = text_start;
         out.push_str(&clamped_slice(input, &mut start, bytes.len()));
     }
+    // C1 control characters (U+0080..U+009F) can arrive as valid UTF-8 and
+    // survive the byte-level scan above; drop them so 8-bit sequences never
+    // reach the plain/TUI/report paths.
+    out.retain(|c| !('\u{80}'..='\u{9F}').contains(&c));
     out
 }
 
@@ -1000,13 +1010,17 @@ fn skip_escape_sequence(bytes: &[u8], esc: usize) -> usize {
     }
 }
 
-/// Char-boundary-safe truncation with an ASCII ellipsis.
+/// Char-boundary-safe truncation with an ASCII ellipsis. A cap below the
+/// four characters the ellipsis needs truncates without one so the result
+/// never exceeds the requested limit.
 fn clip(s: String, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         return s;
     }
-    let keep = max_chars.saturating_sub(3).max(1);
-    let mut clipped: String = s.chars().take(keep).collect();
+    if max_chars < 4 {
+        return s.chars().take(max_chars).collect();
+    }
+    let mut clipped: String = s.chars().take(max_chars - 3).collect();
     clipped.push_str("...");
     clipped
 }
@@ -1015,14 +1029,16 @@ fn collapse_whitespace(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Bounded last-meaningful-line excerpt of a job log for messages.
+/// Bounded last-meaningful-line excerpt of a job log for messages. The
+/// engine's own `# update-agents job` header is skipped, as ui does, so
+/// internal command text never masquerades as the tool's output.
 fn log_excerpt(path: &Path) -> String {
     let text = tail(path, 512);
     let last = text
         .lines()
         .rev()
         .map(str::trim)
-        .find(|line| !line.is_empty())
+        .find(|line| !line.is_empty() && !line.starts_with(LOG_HEADER_PREFIX))
         .unwrap_or("");
     clip(collapse_whitespace(last), 160)
 }
@@ -1242,14 +1258,22 @@ pub fn summary(state: &RunState, explicit: bool) -> String {
             Status::Running => "running",
             Status::Queued => "queued",
         };
-        let mut detail = if !job.before.is_empty() && !job.after.is_empty() {
-            format!("{} -> {}", job.before, job.after)
+        // Versions are user/tool output; sanitize them like every other
+        // human-facing path so a CR or tab cannot break the one-line contract.
+        let before = sanitize_terminal(&job.before);
+        let after = sanitize_terminal(&job.after);
+        let mut detail = if !before.is_empty() && !after.is_empty() {
+            format!(
+                "{} -> {}",
+                collapse_whitespace(&before),
+                collapse_whitespace(&after)
+            )
         } else if !job.message.is_empty() {
             clip(collapse_whitespace(&job.message), 120)
-        } else if !job.before.is_empty() {
-            format!("{} -> (not collected)", job.before)
-        } else if !job.after.is_empty() {
-            format!("(not collected) -> {}", job.after)
+        } else if !before.is_empty() {
+            format!("{} -> (not collected)", collapse_whitespace(&before))
+        } else if !after.is_empty() {
+            format!("(not collected) -> {}", collapse_whitespace(&after))
         } else {
             "-".to_string()
         };
@@ -1915,6 +1939,89 @@ mod tests {
             "the spawned updater must not survive as an orphan"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Regression (issue #14a): a failure message must quote the tool's own
+    /// output, not the engine's `# update-agents job` header line.
+    #[test]
+    fn log_excerpt_skips_internal_header() {
+        let dir = temp_dir("headerexcerpt");
+        let path = dir.join("job.log");
+        write_log_header(&path, &spec("hdr", "hres", "true"));
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"real failure detail\n")
+            .unwrap();
+        let excerpt = log_excerpt(&path);
+        assert_eq!(excerpt, "real failure detail");
+        // Header-only log: nothing to quote instead of the internal path.
+        let header_only = dir.join("header-only.log");
+        write_log_header(&header_only, &spec("hdr", "hres", "true"));
+        assert_eq!(log_excerpt(&header_only), "");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Regression (issue #14b): summary `before -> after` must stay on one
+    /// line even when a captured version carries CR or tab.
+    #[test]
+    fn summary_sanitizes_before_after() {
+        let state = RunState {
+            jobs: vec![Job {
+                spec: spec("dirty", "dres", "true"),
+                status: Status::Succeeded,
+                started: None,
+                elapsed: Duration::ZERO,
+                before: "1.0\r\nb".to_string(),
+                after: "2.0\tc".to_string(),
+                message: String::new(),
+                log: PathBuf::from("/tmp/update-agents-dirty.log"),
+                exit_code: Some(0),
+            }],
+            started: Instant::now(),
+            done: true,
+            run_dir: PathBuf::from("/tmp/update-agents-summary-dirty"),
+        };
+        let text = summary(&state, true);
+        let row = text
+            .lines()
+            .find(|line| line.starts_with("dirty"))
+            .expect("the tool gets a row");
+        assert!(row.contains("1.0"), "{row}");
+        assert!(row.contains("2.0"), "{row}");
+        assert!(!row.contains('\r') && !row.contains('\t'), "{row}");
+    }
+
+    /// Regression (issue #14c): C1 control characters are removed in every
+    /// path, including plain (non-tail) sanitization.
+    #[test]
+    fn sanitize_terminal_strips_c1_controls() {
+        assert_eq!(sanitize_terminal("a\u{80}b\u{9F}c"), "abc");
+        assert_eq!(sanitize_terminal("ok\u{9B}31m"), "ok31m");
+    }
+
+    /// Regression (issue #14d): a version line of escapes only must be an
+    /// error, not Ok("").
+    #[test]
+    fn extract_version_rejects_escape_only_line() {
+        let dir = temp_dir("escapeversion");
+        let path = dir.join("capture.log");
+        fs::write(&path, b"\x1b[31m\n\x1b[0m\n").unwrap();
+        let error = extract_version(&path, 0).expect_err("escape-only lines are not output");
+        assert!(error.contains("no nonempty output line"), "{error}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Regression (issue #14e): a clip cap below the ellipsis width must not
+    /// panic or exceed the cap.
+    #[test]
+    fn clip_respects_tiny_caps() {
+        assert_eq!(clip("abcdef".to_string(), 0), "");
+        assert_eq!(clip("abcdef".to_string(), 1), "a");
+        assert_eq!(clip("abcdef".to_string(), 3), "abc");
+        assert_eq!(clip("abcdef".to_string(), 4), "a...");
+        assert_eq!(clip("가나다라".to_string(), 2), "가나");
     }
 
     /// The failure scan must verify every marker the catalogue accepts and
