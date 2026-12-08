@@ -222,15 +222,19 @@ impl Row {
         self.exit_code = job.exit_code;
         self.started = job.started;
         self.elapsed = job.elapsed;
-        if self.before != job.before {
+        // Compare the capped forms, not the raw engine strings: the engine may
+        // hold a message longer than TEXT_CAP, and comparing the row's capped
+        // copy against the full string would report a change on every tick and
+        // re-copy it forever.
+        if self.before != capped(&job.before, TEXT_CAP) {
             copy_capped(&mut self.before, &job.before, TEXT_CAP);
             self.version_dirty = true;
         }
-        if self.after != job.after {
+        if self.after != capped(&job.after, TEXT_CAP) {
             copy_capped(&mut self.after, &job.after, TEXT_CAP);
             self.version_dirty = true;
         }
-        if self.message != job.message {
+        if self.message != capped(&job.message, TEXT_CAP) {
             copy_capped(&mut self.message, &job.message, TEXT_CAP);
             self.message_dirty = true;
         }
@@ -1321,6 +1325,13 @@ fn copy_capped(dst: &mut String, src: &str, cap: usize) {
     dst.extend(src.chars().take(cap));
 }
 
+/// The first `cap` characters of `src`, the exact form `copy_capped` stores.
+/// Comparisons against a row copy must use this shape; comparing against the
+/// full engine string makes any over-cap value look changed on every tick.
+fn capped(src: &str, cap: usize) -> String {
+    src.chars().take(cap).collect()
+}
+
 fn str_width(s: &str) -> usize {
     Span::raw(s).width()
 }
@@ -1719,5 +1730,21 @@ mod tests {
         dash.move_selection(-1);
         assert_eq!(dash.sel, 0, "moving up skips the hidden row again");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Regression (issue #23): the engine's message may exceed TEXT_CAP (its
+    /// own limit is 512). Comparing the row's capped copy against the full
+    /// string marked the row dirty on every tick and re-copied it forever.
+    #[test]
+    fn an_over_cap_message_stops_being_dirty_after_one_copy() {
+        let long = "x".repeat(TEXT_CAP + 44);
+        let job = job_with(Status::Failed, &long);
+        let mut row = Row::new(&job);
+        row.update(&job);
+        assert!(!row.message_dirty, "a settled row must not stay dirty");
+        assert_eq!(row.message, capped(&long, TEXT_CAP));
+        assert_eq!(row.message.chars().count(), TEXT_CAP);
+        row.update(&job);
+        assert!(!row.message_dirty, "a repeat update must not dirty the row");
     }
 }
