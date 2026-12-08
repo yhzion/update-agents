@@ -1,7 +1,7 @@
 #!/bin/sh
 # One-step setup for update-agents: build and install the binary as a global
-# command, install the bundled catalogue, and register the daily background
-# cron runs (10:00, 12:00, 15:00, 18:00).
+# command, install the bundled catalogue, and register the daily cron runs
+# (10:00, 12:00, 15:00, 18:00).
 #
 # Cron semantics match "run while the computer is on": a time missed because
 # the machine was off or asleep is skipped, not replayed. Re-running this
@@ -22,13 +22,14 @@ esac
 mkdir -p "$data_home/update-agents/agents.d"
 install -m 644 agents.d/*.json "$data_home/update-agents/agents.d/"
 
-# Cron: daily background runs at 10:00, 12:00, 15:00, 18:00. The command
-# line sets PATH explicitly because cron's default PATH (/usr/bin:/bin)
-# misses version-manager and Homebrew bin dirs, and /bin/sh -c expansion
-# resolves $HOME per user. `--bg` detaches, so cron only records the
-# startup acknowledgement.
+# Cron: daily runs at 10:00, 12:00, 15:00, 18:00. The command line sets PATH
+# explicitly because cron's default PATH (/usr/bin:/bin) misses
+# version-manager and Homebrew bin dirs, and /bin/sh -c expansion resolves
+# $HOME per user. `--plain` keeps the run in the foreground, so cron sees
+# the real exit code and mails any failure output; `--bg` would return 0 on
+# the launcher's startup acknowledgement and hide the failure.
 marker="# update-agents scheduled runs"
-entry='0 10,12,15,18 * * * PATH="$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin" $HOME/.cargo/bin/update-agents --bg # update-agents scheduled runs'
+entry='0 10,12,15,18 * * * PATH="$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin" $HOME/.cargo/bin/update-agents --plain # update-agents scheduled runs'
 
 tmp="$(mktemp)"
 # Read the current crontab. "no crontab" is the normal empty case; any other
@@ -52,5 +53,5 @@ rm -f "$tmp"
 
 echo "installed: $(command -v update-agents)"
 echo "catalogue: $data_home/update-agents/agents.d"
-echo "cron:      daily background runs at 10:00, 12:00, 15:00, 18:00"
+echo "cron:      daily runs at 10:00, 12:00, 15:00, 18:00 (foreground, --plain)"
 echo "verify:    crontab -l"
