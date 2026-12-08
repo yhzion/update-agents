@@ -24,9 +24,13 @@ jobs:
             target: aarch64-apple-darwin
           - os: macos-latest
             target: x86_64-apple-darwin
-          - os: ubuntu-latest
+          # Pin the -gnu builds to ubuntu-22.04 (glibc 2.35): these binaries
+          # link glibc dynamically, and ubuntu-latest (24.04, glibc 2.39) would
+          # raise the floor past Ubuntu 22.04, Debian 12 (2.36) and RHEL 9
+          # (2.34). The aarch64 cross build links against the same host libc.
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             target: aarch64-unknown-linux-gnu
     steps:
       - uses: actions/checkout@v4
