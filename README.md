@@ -229,6 +229,7 @@ resolved executable paths and preflight state on your machine.
 | `droid` | Factory Droid | `droid update` |
 | `goose` | Goose | `goose update` |
 | `grok` | Grok CLI | `grok update` |
+| `muse` | Muse Code | `env MUSE_SYNC_UPDATE=1 muse --version` |
 | `omp` | OMP | `omp update` |
 | `opencode` | OpenCode | `opencode upgrade` |
 

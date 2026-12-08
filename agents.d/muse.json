@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "id": "muse",
+  "label": "Muse Code",
+  "installed": "muse",
+  "update": {
+    "program": "env",
+    "args": [
+      "MUSE_SYNC_UPDATE=1",
+      "muse",
+      "--version"
+    ]
+  },
+  "version": {
+    "program": "muse",
+    "args": [
+      "--version"
+    ]
+  },
+  "version_line": 0,
+  "resource": "muse",
+  "failure_contains": [],
+  "checks": []
+}
