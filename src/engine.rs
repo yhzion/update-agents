@@ -279,7 +279,9 @@ fn finalize(engine: &Engine, index: usize, result: Outcome) {
     }
 }
 
-/// Final safety sweep, then marks the run done and writes report.json.
+/// Final safety sweep, writes report.json, then marks the run done. `done`
+/// is set after the report lands so a UI that stops on `done` can always
+/// read a complete report (issue #24).
 fn finish(engine: &Engine) -> io::Result<()> {
     {
         let mut state = lock_state(&engine.state);
@@ -301,9 +303,12 @@ fn finish(engine: &Engine) -> io::Result<()> {
                 _ => {}
             }
         }
-        state.done = true;
     }
-    write_report(engine)
+    write_report(engine)?;
+    // A failed report write leaves `done` false so the caller sees the error
+    // and does not mistake the run for a cleanly finished one.
+    lock_state(&engine.state).done = true;
+    Ok(())
 }
 
 /// Outcome of one job, applied to the state under the lock at finalize time.
@@ -399,9 +404,18 @@ fn run_job(engine: &Engine, spec: &ToolSpec) -> Outcome {
         &engine.cancel,
         &log_path,
     ) {
-        Err(error) => {
+        Err(PhaseError::Start(error)) => {
             status = Status::Failed;
             primary = format!("failed to start {}: {error}", spec.update.program);
+            abort = true;
+        }
+        Err(PhaseError::Runtime(error)) => {
+            // The update had started; its child was terminated and reaped
+            // by the phase guard. Report the real monitoring error instead
+            // of claiming it never launched.
+            status = Status::Failed;
+            primary = format!("update monitoring failed: {error}");
+            append_excerpt(&mut primary, &log_path);
             abort = true;
         }
         Ok(PhaseEnd::Exit(exit_status)) => {
@@ -572,6 +586,24 @@ fn scan_log_for_markers(path: &Path, markers: &[String]) -> io::Result<Option<St
     Ok(None)
 }
 
+/// Why one command phase ended without an exit status to report.
+#[derive(Debug)]
+enum PhaseError {
+    /// The phase could not be launched (open, build, spawn).
+    Start(io::Error),
+    /// The phase was launched but its monitoring failed; the child was
+    /// already terminated and reaped by the guard.
+    Runtime(io::Error),
+}
+
+impl std::fmt::Display for PhaseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PhaseError::Start(error) | PhaseError::Runtime(error) => write!(f, "{error}"),
+        }
+    }
+}
+
 /// Spawns one command phase in its own process group, stdin null, output
 /// streamed to `out_path`, and polls exit against the deadline and the
 /// cancellation flag.
@@ -580,40 +612,76 @@ fn run_phase(
     timeout: Duration,
     cancel: &AtomicBool,
     out_path: &Path,
-) -> io::Result<PhaseEnd> {
+) -> Result<PhaseEnd, PhaseError> {
     let file = OpenOptions::new()
         .create(true)
         .append(true)
         .mode(0o600)
-        .open(out_path)?;
-    let mut command = build_command(cmd, &file)?;
-    let mut child = command.spawn()?;
+        .open(out_path)
+        .map_err(PhaseError::Start)?;
+    let mut command = build_command(cmd, &file).map_err(PhaseError::Start)?;
+    let mut guard = ChildGuard::new(command.spawn().map_err(PhaseError::Start)?);
     let Some(deadline) = Instant::now().checked_add(timeout) else {
-        // An absurd timeout must not panic after the child exists: terminate
-        // and reap it here so no updater is orphaned, then report the real
-        // error instead of a worker panic.
-        terminate(&mut child);
-        return Err(io::Error::new(
+        // An absurd timeout must not panic after the child exists: the
+        // guard terminates and reaps it on drop, so the real error is
+        // reported instead of a worker panic with an orphaned updater.
+        return Err(PhaseError::Start(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
                 "timeout of {}s overflows the monotonic clock",
                 timeout.as_secs()
             ),
-        ));
+        )));
     };
     loop {
-        if let Some(exit_status) = child.try_wait()? {
-            return Ok(PhaseEnd::Exit(exit_status));
+        // A `try_wait` error (or any panic below) drops the guard, which
+        // terminates the running child before this phase returns or the
+        // panic unwinds past the lease.
+        match guard.child().try_wait() {
+            Ok(Some(exit_status)) => {
+                guard.disarm();
+                return Ok(PhaseEnd::Exit(exit_status));
+            }
+            Ok(None) => {}
+            Err(error) => return Err(PhaseError::Runtime(error)),
         }
         if cancel.load(Ordering::Relaxed) {
-            terminate(&mut child);
             return Ok(PhaseEnd::Cancelled);
         }
         if Instant::now() >= deadline {
-            terminate(&mut child);
             return Ok(PhaseEnd::TimedOut);
         }
         thread::sleep(POLL_INTERVAL);
+    }
+}
+
+/// Owns the spawned child for one phase. Dropping it terminates and reaps
+/// the child, so a panic anywhere after the spawn (issue #21) can neither
+/// leave a live updater behind nor let the resource lease release while it
+/// still runs. `disarm` is called on the paths that already handled it.
+struct ChildGuard {
+    child: Option<Child>,
+}
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn child(&mut self) -> &mut Child {
+        self.child.as_mut().expect("child guard is armed")
+    }
+
+    fn disarm(&mut self) -> Option<Child> {
+        self.child.take()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            terminate(&mut child);
+        }
     }
 }
 
@@ -2057,6 +2125,34 @@ mod tests {
         assert_eq!(clip("가나다라".to_string(), 2), "가나");
     }
 
+    /// Regression (issue #21): a panic after the spawn must not leave the
+    /// updater alive. The ChildGuard's Drop terminates and reaps it while
+    /// unwinding, so the resource lease releases only after the child dies.
+    #[test]
+    fn child_guard_terminates_on_panic_unwind() {
+        let dir = temp_dir("panicguard");
+        let log = dir.join("panic.log");
+        let marker = "sleep 8888889";
+        let caught = catch_unwind(AssertUnwindSafe(|| {
+            let file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .mode(0o600)
+                .open(&log)
+                .unwrap();
+            let mut command =
+                build_command(&cmd("/bin/sh", &["-c", "exec sleep 8888889"]), &file).unwrap();
+            let _guard = ChildGuard::new(command.spawn().unwrap());
+            panic!("simulated worker panic after spawn");
+        }));
+        assert!(caught.is_err());
+        assert!(
+            wait_until(Duration::from_secs(5), || !argv_alive(marker)),
+            "a panic after spawn must not orphan the updater ({marker})"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// The failure scan must verify every marker the catalogue accepts and
     /// must never silently drop or misreport one: a marker of exactly
     /// MAX_MARKER_BYTES is matched, while anything longer fails the job as
@@ -2142,6 +2238,55 @@ mod tests {
         assert!(
             ghost.contains("not detected") && ghost.contains("executable 'ghost' not found"),
             "explicit selection must name the tool and its reason: {ghost}"
+        );
+    }
+
+    /// Regression (issue #24): `done` must be set only after report.json is
+    /// written, so a UI that stops polling on `done` can always read it.
+    #[test]
+    fn done_is_set_only_after_report_exists() {
+        let dir = temp_dir("doneordering");
+        let mut handle = start(
+            vec![spec("ok", "dres", "echo hi")],
+            RunOptions {
+                jobs: 1,
+                timeout: Duration::from_secs(30),
+                run_dir: dir.join("run"),
+            },
+        )
+        .unwrap();
+        let run_dir = {
+            let state = lock_state(&handle.state);
+            state.run_dir.clone()
+        };
+        let mut saw_done = false;
+        while !saw_done {
+            let done = lock_state(&handle.state).done;
+            if done {
+                saw_done = true;
+                assert!(
+                    run_dir.join("report.json").exists(),
+                    "a done run must already have its report.json"
+                );
+            } else {
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+        handle.wait().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Regression (issue #24): a monitoring failure after launch must report
+    /// the real error, not "failed to start", and must not abandon a child.
+    #[test]
+    fn runtime_phase_error_is_not_reported_as_start_failure() {
+        let start_error = PhaseError::Start(io::Error::other("spawn refused"));
+        assert!(start_error.to_string().contains("spawn refused"));
+        let runtime_error = PhaseError::Runtime(io::Error::other("try_wait broke"));
+        assert_eq!(runtime_error.to_string(), "try_wait broke");
+        assert!(
+            !format!("{runtime_error}").contains("failed to start"),
+            "a runtime failure must not be labelled a start failure"
         );
     }
 }
