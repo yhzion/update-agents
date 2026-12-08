@@ -48,6 +48,11 @@ dirs (`/opt/homebrew/bin`, `/usr/local/bin`) on the cron PATH, and never assume
 Homebrew need their README caveat; a vendored updater that blindly re-installs
 into a package-manager prefix must be checked against a brew install.
 
+CI runs on the workstation `update-agents-ws` runner and the Mac
+`update-agents-mac` runner (systemd user unit and launchd agent). Both must be
+online before a push; never let one matrix leg fall back to a hosted image
+without the comment swap.
+
 ## Browser checks
 
 When a change needs a browser, drive it over the Mac tunnel with the ego-lite

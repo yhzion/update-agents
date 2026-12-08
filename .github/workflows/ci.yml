@@ -10,9 +10,19 @@ permissions:
 
 jobs:
   check:
-    # Workstation runner (update-agents-ws, systemd user unit), not a hosted
-    # image: `runs-on: ubuntu-latest` whenever hosted minutes return.
-    runs-on: [self-hosted, linux]
+    # Workstation runners (update-agents-ws here, update-agents-mac on the
+    # Mac; systemd and launchd user services), not hosted images: restore
+    # ubuntu-latest / macos-latest whenever hosted minutes return.
+    name: check (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux
+            runs-on: [self-hosted, linux]
+          - os: macos
+            runs-on: [self-hosted, macos]
+    runs-on: ${{ matrix.runs-on }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
