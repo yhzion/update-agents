@@ -297,17 +297,78 @@ fn mkdir_private(path: &Path) -> io::Result<()> {
     fs::set_permissions(path, Permissions::from_mode(0o700))
 }
 
+/// Run directories older than this are removed at startup.
+const RUN_DIR_RETENTION_SECS: u64 = 14 * 86_400;
+
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 fn make_run_dir(state_dir: &Path) -> Result<PathBuf, String> {
     let runs = state_dir.join("runs");
     mkdir_private(&runs).map_err(|e| format!("cannot create {}: {e}", runs.display()))?;
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let dir = runs.join(format!("{}-{}", utc_timestamp(secs), std::process::id()));
+    let dir = runs.join(format!(
+        "{}-{}",
+        utc_timestamp(now_epoch_secs()),
+        std::process::id()
+    ));
     fs::create_dir(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let _ = fs::set_permissions(&dir, Permissions::from_mode(0o700));
     Ok(dir)
+}
+
+/// The `<YYYYMMDD>-<HHMMSS>` prefix of a run-dir name, or `None` unless the
+/// name is exactly this program's naming `<YYYYMMDD>-<HHMMSS>-<pid>` in
+/// ASCII digits. Retention never touches anything else.
+fn run_dir_timestamp(name: &str) -> Option<&str> {
+    let b = name.as_bytes();
+    if b.len() <= 16 || b[8] != b'-' || b[15] != b'-' {
+        return None;
+    }
+    if !b[..8].iter().all(|c| c.is_ascii_digit())
+        || !b[9..15].iter().all(|c| c.is_ascii_digit())
+        || !b[16..].iter().all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(&name[..15])
+}
+
+#[cfg(test)]
+fn is_run_dir_name(name: &str) -> bool {
+    run_dir_timestamp(name).is_some()
+}
+
+/// Whether a run-dir name is older than the retention window. The timestamp
+/// is fixed-width, zero-padded UTC, so plain string order is time order.
+fn run_dir_expired(name: &str, now_secs: u64) -> bool {
+    run_dir_timestamp(name).is_some_and(|ts| {
+        ts < utc_timestamp(now_secs.saturating_sub(RUN_DIR_RETENTION_SECS)).as_str()
+    })
+}
+
+/// Best-effort removal of expired run directories under `<state>/runs`.
+/// Only directories whose names match this program's run-dir naming are
+/// considered; an unreadable entry or failed removal is skipped, never fatal.
+fn cleanup_old_run_dirs(state_dir: &Path, now_secs: u64) {
+    let entries = match fs::read_dir(state_dir.join("runs")) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    for entry in entries.flatten() {
+        // `file_type` does not follow symlinks, so a link is never a candidate.
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        match entry.file_name().to_str() {
+            Some(name) if run_dir_expired(name, now_secs) => {}
+            _ => continue,
+        }
+        let _ = fs::remove_dir_all(entry.path());
+    }
 }
 
 /// Days-to-civil conversion (Howard Hinnant algorithm), UTC, no dependencies.
@@ -1067,17 +1128,15 @@ fn run_updates(args: &[OsString], opts: &Options, bg_child: bool, ack_fd: Option
         Ok(d) => d,
         Err(e) => return fail_startup(ack_fd, &e, EX_FAILURE),
     };
-    let run_dir = match make_run_dir(&state_dir) {
-        Ok(d) => d,
-        Err(e) => return fail_startup(ack_fd, &e, EX_FAILURE),
-    };
-
-    // Background child captures all output in the private run directory before
-    // anything prints from here on.
-    if bg_child {
-        if let Err(e) = redirect_stdio(&run_dir) {
-            return fail_startup(ack_fd, &format!("cannot attach run log: {e}"), EX_FAILURE);
-        }
+    // The lock file lives in the state directory, so the directory must
+    // exist first. Run directories are created only further down, after the
+    // lock and the admission gates, so a rejected run leaves nothing behind.
+    if let Err(e) = mkdir_private(&state_dir) {
+        return fail_startup(
+            ack_fd,
+            &format!("cannot create {}: {e}", state_dir.display()),
+            EX_FAILURE,
+        );
     }
 
     // Single process at a time; the lock is held until every child has exited.
@@ -1105,6 +1164,25 @@ fn run_updates(args: &[OsString], opts: &Options, bg_child: bool, ack_fd: Option
             "shutdown signal received before updates started",
             EX_FAILURE,
         );
+    }
+
+    // Retention runs under the lock, so only one process ever deletes.
+    cleanup_old_run_dirs(&state_dir, now_epoch_secs());
+
+    let run_dir = match make_run_dir(&state_dir) {
+        Ok(d) => d,
+        Err(e) => return fail_startup(ack_fd, &e, EX_FAILURE),
+    };
+
+    // Background child captures all output in the private run directory
+    // before the engine can print anything. Earlier failures went to the
+    // launcher's own stderr and the ack pipe.
+    if bg_child {
+        if let Err(e) = redirect_stdio(&run_dir) {
+            // Nothing was written into the run directory yet.
+            let _ = fs::remove_dir_all(&run_dir);
+            return fail_startup(ack_fd, &format!("cannot attach run log: {e}"), EX_FAILURE);
+        }
     }
 
     let mut handle = match engine::start(
@@ -1204,7 +1282,9 @@ PATHS:
     --agents-dir DIR      replaces both of the above
     runs                  ~/.local/state/update-agents/runs/<time>-<pid>/
                           report.json + per-agent logs; one process at a time
-                          is enforced with a lock while updates run
+                          is enforced with a lock while updates run; run
+                          directories older than 14 days are removed at
+                          startup
 
 TUI COMPLETION:
     Once every update finishes, the dashboard shows a five-second countdown.
@@ -1362,5 +1442,85 @@ mod tests {
         );
         // u64::MAX used to pass parsing and overflow `Instant + Duration`.
         assert!(parse_secs("18446744073709551615", "--timeout").is_err());
+    }
+
+    #[test]
+    fn run_dir_name_matching_is_conservative() {
+        assert!(is_run_dir_name("20260101-000000-123"));
+        assert!(is_run_dir_name("19700101-000000-1"));
+        // Anything not exactly <YYYYMMDD>-<HHMMSS>-<pid> is left alone.
+        assert!(!is_run_dir_name("20260101-000000-123-4"));
+        assert!(!is_run_dir_name("2026010-030405-123"));
+        assert!(!is_run_dir_name("20260102-03040-123"));
+        assert!(!is_run_dir_name("20260102-030405-"));
+        assert!(!is_run_dir_name("20260102-030405-12a"));
+        assert!(!is_run_dir_name("report.json"));
+        assert!(!is_run_dir_name("keep-me"));
+        assert!(!is_run_dir_name(""));
+    }
+
+    #[test]
+    fn run_dir_expiry_uses_fourteen_day_cutoff() {
+        let now = 1_800_000_000u64;
+        let day = 86_400;
+        let name = |secs: u64| format!("{}-42", utc_timestamp(secs));
+
+        assert!(!run_dir_expired(&name(now), now), "a fresh run is kept");
+        assert!(
+            !run_dir_expired(&name(now - 14 * day), now),
+            "exactly at the boundary is still within retention"
+        );
+        assert!(
+            run_dir_expired(&name(now - 14 * day - 1), now),
+            "one second past retention is expired"
+        );
+        assert!(run_dir_expired("20200101-000000-999", now));
+
+        // Names this program did not create are never expired, and a clock
+        // that moved backwards (cutoff before the epoch) deletes nothing.
+        assert!(!run_dir_expired("not-a-run-dir", now));
+        assert!(!run_dir_expired("19700101-000000-1", 100));
+    }
+
+    #[test]
+    fn cleanup_removes_only_expired_run_directories() {
+        let tag = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let state = std::env::temp_dir().join(format!(
+            "update-agents-cleanup-{}-{tag}",
+            std::process::id()
+        ));
+        let runs = state.join("runs");
+        let now = 1_800_000_000u64;
+        let fresh = format!("{}-7", utc_timestamp(now));
+
+        fs::create_dir_all(runs.join("20200101-000000-999")).unwrap();
+        fs::create_dir_all(runs.join("20200101-000000-999/old.log")).unwrap();
+        fs::create_dir_all(runs.join(&fresh)).unwrap();
+        fs::create_dir_all(runs.join("not-a-run-dir")).unwrap();
+        fs::write(runs.join("20200101-000000-998"), b"file").unwrap();
+
+        cleanup_old_run_dirs(&state, now);
+
+        assert!(
+            !runs.join("20200101-000000-999").exists(),
+            "expired run dir (with contents) is removed"
+        );
+        assert!(runs.join(&fresh).exists(), "fresh run dir is kept");
+        assert!(
+            runs.join("not-a-run-dir").exists(),
+            "foreign directory names are never touched"
+        );
+        assert!(
+            runs.join("20200101-000000-998").exists(),
+            "plain files are never touched"
+        );
+
+        // A missing runs directory is not an error.
+        cleanup_old_run_dirs(&state.join("absent"), now);
+
+        let _ = fs::remove_dir_all(&state);
     }
 }
