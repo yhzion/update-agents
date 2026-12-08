@@ -882,6 +882,13 @@ fn has_network() -> bool {
     false
 }
 
+/// Offline gate decision: background children skip it (their launcher already
+/// probed), and list mode never needs the network because it only reads the
+/// local catalogue.
+fn offline_gate_blocks(ack_fd: Option<i32>, list: bool, network: bool) -> bool {
+    ack_fd.is_none() && !list && !network
+}
+
 fn real_main() -> i32 {
     install_signal_handlers();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -927,7 +934,9 @@ fn real_main() -> i32 {
     // connects to IP literals: no DNS, no HTTP, no child processes.
     // Background children skip it: their launcher already checked, and a
     // network loss after launch is the updaters' own failure to handle.
-    if ack_fd.is_none() && !has_network() {
+    // List mode (--list/--dry-run) also skips it: printing the catalogue reads
+    // local files only, so an offline machine still gets the list.
+    if offline_gate_blocks(ack_fd, opts.list, has_network()) {
         println!("update-agents: no network access; exiting without updates");
         return EX_OK;
     }
@@ -1317,5 +1326,16 @@ mod tests {
             updating_header(4, 1, 4, 600),
             "updating 4 agent(s), 1 not detected, jobs=4, timeout=600s"
         );
+    }
+    #[test]
+    fn offline_gate_exempts_list_and_background_children() {
+        // Foreground update run without network: exits quietly.
+        assert!(offline_gate_blocks(None, false, false));
+        // --list/--dry-run read only the local catalogue; they must print.
+        assert!(!offline_gate_blocks(None, true, false));
+        // A background child's launcher already probed the network.
+        assert!(!offline_gate_blocks(Some(9), false, false));
+        // Any connectivity lets the run proceed.
+        assert!(!offline_gate_blocks(None, false, true));
     }
 }
