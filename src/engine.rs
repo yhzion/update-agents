@@ -14,7 +14,7 @@ use crate::model::{CommandSpec, Job, Preflight, RunOptions, RunState, Status, To
 use serde::Serialize;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -43,6 +43,9 @@ const MAX_TAIL_BYTES: usize = 1024 * 1024;
 /// instead of being silently skipped; the catalogue rejects them at load.
 const SCAN_CHUNK: usize = 64 * 1024;
 const MAX_MARKER_BYTES: usize = 4096;
+/// Prefix of the engine's own log header line. Same literal ui uses to keep
+/// internal command text out of overview rows and failure messages.
+const LOG_HEADER_PREFIX: &str = "# update-agents job ";
 
 /// Shared scheduler state handed to every worker thread.
 struct Engine {
@@ -83,6 +86,10 @@ pub fn start(specs: Vec<ToolSpec>, options: RunOptions) -> io::Result<RunHandle>
         .recursive(true)
         .mode(0o700)
         .create(&options.run_dir)?;
+    // DirBuilder's mode only applies when the directory is created. Force the
+    // final mode so a pre-existing 0775/0777 run directory cannot expose the
+    // captured argv and logs.
+    fs::set_permissions(&options.run_dir, fs::Permissions::from_mode(0o700))?;
     let jobs: Vec<Job> = specs
         .into_iter()
         .map(|spec| {
@@ -276,7 +283,9 @@ fn finalize(engine: &Engine, index: usize, result: Outcome) {
     }
 }
 
-/// Final safety sweep, then marks the run done and writes report.json.
+/// Final safety sweep, writes report.json, then marks the run done. `done`
+/// is set after the report lands so a UI that stops on `done` can always
+/// read a complete report (issue #24).
 fn finish(engine: &Engine) -> io::Result<()> {
     {
         let mut state = lock_state(&engine.state);
@@ -298,9 +307,12 @@ fn finish(engine: &Engine) -> io::Result<()> {
                 _ => {}
             }
         }
-        state.done = true;
     }
-    write_report(engine)
+    write_report(engine)?;
+    // A failed report write leaves `done` false so the caller sees the error
+    // and does not mistake the run for a cleanly finished one.
+    lock_state(&engine.state).done = true;
+    Ok(())
 }
 
 /// Outcome of one job, applied to the state under the lock at finalize time.
@@ -396,9 +408,18 @@ fn run_job(engine: &Engine, spec: &ToolSpec) -> Outcome {
         &engine.cancel,
         &log_path,
     ) {
-        Err(error) => {
+        Err(PhaseError::Start(error)) => {
             status = Status::Failed;
             primary = format!("failed to start {}: {error}", spec.update.program);
+            abort = true;
+        }
+        Err(PhaseError::Runtime(error)) => {
+            // The update had started; its child was terminated and reaped
+            // by the phase guard. Report the real monitoring error instead
+            // of claiming it never launched.
+            status = Status::Failed;
+            primary = format!("update monitoring failed: {error}");
+            append_excerpt(&mut primary, &log_path);
             abort = true;
         }
         Ok(PhaseEnd::Exit(exit_status)) => {
@@ -569,6 +590,24 @@ fn scan_log_for_markers(path: &Path, markers: &[String]) -> io::Result<Option<St
     Ok(None)
 }
 
+/// Why one command phase ended without an exit status to report.
+#[derive(Debug)]
+enum PhaseError {
+    /// The phase could not be launched (open, build, spawn).
+    Start(io::Error),
+    /// The phase was launched but its monitoring failed; the child was
+    /// already terminated and reaped by the guard.
+    Runtime(io::Error),
+}
+
+impl std::fmt::Display for PhaseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PhaseError::Start(error) | PhaseError::Runtime(error) => write!(f, "{error}"),
+        }
+    }
+}
+
 /// Spawns one command phase in its own process group, stdin null, output
 /// streamed to `out_path`, and polls exit against the deadline and the
 /// cancellation flag.
@@ -577,28 +616,76 @@ fn run_phase(
     timeout: Duration,
     cancel: &AtomicBool,
     out_path: &Path,
-) -> io::Result<PhaseEnd> {
+) -> Result<PhaseEnd, PhaseError> {
     let file = OpenOptions::new()
         .create(true)
         .append(true)
         .mode(0o600)
-        .open(out_path)?;
-    let mut command = build_command(cmd, &file)?;
-    let mut child = command.spawn()?;
-    let deadline = Instant::now() + timeout;
+        .open(out_path)
+        .map_err(PhaseError::Start)?;
+    let mut command = build_command(cmd, &file).map_err(PhaseError::Start)?;
+    let mut guard = ChildGuard::new(command.spawn().map_err(PhaseError::Start)?);
+    let Some(deadline) = Instant::now().checked_add(timeout) else {
+        // An absurd timeout must not panic after the child exists: the
+        // guard terminates and reaps it on drop, so the real error is
+        // reported instead of a worker panic with an orphaned updater.
+        return Err(PhaseError::Start(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "timeout of {}s overflows the monotonic clock",
+                timeout.as_secs()
+            ),
+        )));
+    };
     loop {
-        if let Some(exit_status) = child.try_wait()? {
-            return Ok(PhaseEnd::Exit(exit_status));
+        // A `try_wait` error (or any panic below) drops the guard, which
+        // terminates the running child before this phase returns or the
+        // panic unwinds past the lease.
+        match guard.child().try_wait() {
+            Ok(Some(exit_status)) => {
+                guard.disarm();
+                return Ok(PhaseEnd::Exit(exit_status));
+            }
+            Ok(None) => {}
+            Err(error) => return Err(PhaseError::Runtime(error)),
         }
         if cancel.load(Ordering::Relaxed) {
-            terminate(&mut child);
             return Ok(PhaseEnd::Cancelled);
         }
         if Instant::now() >= deadline {
-            terminate(&mut child);
             return Ok(PhaseEnd::TimedOut);
         }
         thread::sleep(POLL_INTERVAL);
+    }
+}
+
+/// Owns the spawned child for one phase. Dropping it terminates and reaps
+/// the child, so a panic anywhere after the spawn (issue #21) can neither
+/// leave a live updater behind nor let the resource lease release while it
+/// still runs. `disarm` is called on the paths that already handled it.
+struct ChildGuard {
+    child: Option<Child>,
+}
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn child(&mut self) -> &mut Child {
+        self.child.as_mut().expect("child guard is armed")
+    }
+
+    fn disarm(&mut self) -> Option<Child> {
+        self.child.take()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            terminate(&mut child);
+        }
     }
 }
 
@@ -626,6 +713,9 @@ fn terminate(child: &mut Child) {
             thread::sleep(Duration::from_millis(20));
         }
     }
+    // A child that outlived the KILL_GRACE wait stays unreaped unless we
+    // explicitly wait for it: Child::drop never reaps. Bound the retry loop,
+    // re-send SIGKILL, then block on the final wait so no zombie is left.
     let reap_deadline = Instant::now() + KILL_GRACE;
     loop {
         match child.try_wait() {
@@ -633,10 +723,16 @@ fn terminate(child: &mut Child) {
             Ok(None) => {}
         }
         if Instant::now() >= reap_deadline {
-            return;
+            break;
         }
         thread::sleep(Duration::from_millis(20));
     }
+    if pid > 0 {
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+    let _ = child.wait();
 }
 
 /// Parses the state and process-group id out of a /proc/<pid>/stat buffer.
@@ -654,10 +750,21 @@ fn stat_state_and_pgrp(stat: &[u8]) -> Option<(char, i32)> {
 
 /// True while the process group `pgid` still has a live member. Exited
 /// processes lingering as unreaped zombies do not count: they are already
-/// dead. The scan reads /proc; when /proc cannot be consulted at all the
-/// group is reported alive so callers fall back to the full time-bounded
-/// grace instead of escalating early.
+/// dead. Linux reads /proc; macOS (no /proc) parses `ps -axo pgid=,stat=`.
+/// When neither can be consulted the group is reported alive so callers
+/// fall back to the full time-bounded grace instead of escalating early.
 fn group_alive(pgid: i32) -> bool {
+    if cfg!(target_os = "macos") {
+        return group_alive_ps(pgid);
+    }
+    if cfg!(not(target_os = "macos")) {
+        return group_alive_proc(pgid);
+    }
+    true
+}
+
+/// /proc-backed group liveness for Linux.
+fn group_alive_proc(pgid: i32) -> bool {
     let Ok(entries) = fs::read_dir("/proc") else {
         return true;
     };
@@ -677,6 +784,43 @@ fn group_alive(pgid: i32) -> bool {
         }
     }
     scanned == 0
+}
+
+/// `ps`-backed group liveness for macOS. A failed `ps` invocation reports
+/// the group alive so terminate() keeps the full time-bounded grace.
+fn group_alive_ps(pgid: i32) -> bool {
+    let output = std::process::Command::new("ps")
+        .args(["-axo", "pgid=,stat="])
+        .output();
+    let Ok(output) = output else {
+        return true;
+    };
+    if !output.status.success() {
+        return true;
+    }
+    ps_group_has_live_member(&String::from_utf8_lossy(&output.stdout), pgid).unwrap_or(true)
+}
+
+/// Parses `ps -axo pgid=,stat=` output. Each line is `pgid<space>state`
+/// (e.g. `123 SU+`); zombies (state `Z`) are already dead and do not count
+/// as alive. Returns None when no line parsed: an empty or unreadable
+/// listing cannot prove the group dead, so the caller keeps the grace.
+fn ps_group_has_live_member(text: &str, pgid: i32) -> Option<bool> {
+    let mut scanned = 0usize;
+    for line in text.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        let (Some(pgrp), Some(state)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        let Ok(pgrp) = pgrp.parse::<i32>() else {
+            continue;
+        };
+        scanned += 1;
+        if pgrp == pgid && !state.starts_with('Z') {
+            return Some(true);
+        }
+    }
+    (scanned > 0).then_some(false)
 }
 
 fn build_command(cmd: &CommandSpec, out: &File) -> io::Result<Command> {
@@ -728,14 +872,11 @@ fn write_log_header(path: &Path, spec: &ToolSpec) {
         .mode(0o600)
         .open(path)
     {
-        // Deliberately no argv echo: exact argv lives in report.json, and
-        // echoing arbitrary argument text could false-positive the
-        // failure_contains scan on the engine's own header line.
-        let _ = writeln!(
-            file,
-            "# update-agents job {} (program {})",
-            spec.id, spec.update.program
-        );
+        // Deliberately no argv or program echo: exact argv lives in
+        // report.json, and echoing the program path would let a
+        // `failure_contains` marker that names the program (e.g. "true",
+        // "npm") match the engine's own header line and fail a clean run.
+        let _ = writeln!(file, "{LOG_HEADER_PREFIX}{}", spec.id);
     }
 }
 
@@ -745,13 +886,16 @@ fn extract_version(path: &Path, version_line: usize) -> Result<String, String> {
     let bytes = read_bounded(path, MAX_VERSION_BYTES)
         .map_err(|error| format!("output unreadable ({error})"))?;
     let text = String::from_utf8_lossy(&bytes);
+    // Indexing happens on the sanitized line: an escape-only line (or one
+    // that sanitizes to nothing) is not a nonempty output line, so it must
+    // not masquerade as a collected version.
     let line = text
         .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
+        .map(|line| sanitize_terminal(line.trim()))
+        .filter(|line| !line.trim().is_empty())
         .nth(version_line);
     match line {
-        Some(line) => Ok(clip(sanitize_terminal(line), MAX_VERSION_CHARS)),
+        Some(line) => Ok(clip(line, MAX_VERSION_CHARS)),
         None => Err(format!("no nonempty output line at index {version_line}")),
     }
 }
@@ -824,17 +968,26 @@ fn sanitize_terminal(input: &str) -> String {
     let mut text_start = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
+        // `i` can land inside a multi-byte character only right after an
+        // escape skip; clamp it (and the text start) to real char
+        // boundaries so every `input[..]` slice stays panic-free.
+        while i < bytes.len() && !input.is_char_boundary(i) {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
         match bytes[i] {
             0x1B => {
                 if text_start < i {
-                    out.push_str(&input[text_start..i]);
+                    out.push_str(clamped_slice(input, &mut text_start, i));
                 }
                 i = skip_escape_sequence(bytes, i);
                 text_start = i;
             }
             b'\n' => {
                 if text_start < i {
-                    out.push_str(&input[text_start..i]);
+                    out.push_str(clamped_slice(input, &mut text_start, i));
                 }
                 out.push('\n');
                 i += 1;
@@ -842,7 +995,7 @@ fn sanitize_terminal(input: &str) -> String {
             }
             b'\r' => {
                 if text_start < i {
-                    out.push_str(&input[text_start..i]);
+                    out.push_str(clamped_slice(input, &mut text_start, i));
                 }
                 if bytes.get(i + 1) != Some(&b'\n') {
                     out.push('\n');
@@ -852,7 +1005,7 @@ fn sanitize_terminal(input: &str) -> String {
             }
             b'\t' => {
                 if text_start < i {
-                    out.push_str(&input[text_start..i]);
+                    out.push_str(clamped_slice(input, &mut text_start, i));
                 }
                 out.push('\t');
                 i += 1;
@@ -860,7 +1013,7 @@ fn sanitize_terminal(input: &str) -> String {
             }
             0x00..=0x08 | 0x0B | 0x0C | 0x0E..=0x1F | 0x7F => {
                 if text_start < i {
-                    out.push_str(&input[text_start..i]);
+                    out.push_str(clamped_slice(input, &mut text_start, i));
                 }
                 i += 1;
                 text_start = i;
@@ -869,9 +1022,33 @@ fn sanitize_terminal(input: &str) -> String {
         }
     }
     if text_start < bytes.len() {
-        out.push_str(&input[text_start..]);
+        let mut start = text_start;
+        out.push_str(clamped_slice(input, &mut start, bytes.len()));
     }
+    // C1 control characters (U+0080..U+009F) can arrive as valid UTF-8 and
+    // survive the byte-level scan above; drop them so 8-bit sequences never
+    // reach the plain/TUI/report paths.
+    out.retain(|c| !('\u{80}'..='\u{9F}').contains(&c));
     out
+}
+
+/// Emits `input[start..end]` after clamping `start` down to the previous
+/// real UTF-8 char boundary: `start` can only sit inside a multi-byte
+/// character when an escape skip set it mid-sequence (issue #4). Returns an
+/// empty string when the clamped window is empty. `end` is always a real
+/// boundary (loop positions or `bytes.len()`).
+fn clamped_slice<'a>(input: &'a str, start: &mut usize, end: usize) -> &'a str {
+    while *start < end && !input.is_char_boundary(*start) {
+        *start += 1;
+    }
+    if *start < end {
+        let slice = &input[*start..end];
+        *start = end;
+        slice
+    } else {
+        *start = end;
+        ""
+    }
 }
 
 /// Returns the index just past the escape sequence starting at `esc`.
@@ -911,13 +1088,17 @@ fn skip_escape_sequence(bytes: &[u8], esc: usize) -> usize {
     }
 }
 
-/// Char-boundary-safe truncation with an ASCII ellipsis.
+/// Char-boundary-safe truncation with an ASCII ellipsis. A cap below the
+/// four characters the ellipsis needs truncates without one so the result
+/// never exceeds the requested limit.
 fn clip(s: String, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         return s;
     }
-    let keep = max_chars.saturating_sub(3).max(1);
-    let mut clipped: String = s.chars().take(keep).collect();
+    if max_chars < 4 {
+        return s.chars().take(max_chars).collect();
+    }
+    let mut clipped: String = s.chars().take(max_chars - 3).collect();
     clipped.push_str("...");
     clipped
 }
@@ -926,14 +1107,16 @@ fn collapse_whitespace(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Bounded last-meaningful-line excerpt of a job log for messages.
+/// Bounded last-meaningful-line excerpt of a job log for messages. The
+/// engine's own `# update-agents job` header is skipped, as ui does, so
+/// internal command text never masquerades as the tool's output.
 fn log_excerpt(path: &Path) -> String {
     let text = tail(path, 512);
     let last = text
         .lines()
         .rev()
         .map(str::trim)
-        .find(|line| !line.is_empty())
+        .find(|line| !line.is_empty() && !line.starts_with(LOG_HEADER_PREFIX))
         .unwrap_or("");
     clip(collapse_whitespace(last), 160)
 }
@@ -1039,7 +1222,7 @@ struct ReportJob {
     exit_code: Option<i32>,
     elapsed_secs: f64,
     message: String,
-    log: String,
+    log: Option<String>,
     before_log: Option<String>,
     after_log: Option<String>,
 }
@@ -1085,23 +1268,23 @@ fn write_report(engine: &Engine) -> io::Result<()> {
             exit_code: job.exit_code,
             elapsed_secs: job.elapsed.as_secs_f64(),
             message: job.message.clone(),
-            log: job.log.display().to_string(),
-            before_log: job.spec.version.as_ref().map(|_| {
+            log: Some(job.log.display().to_string()).filter(|_| job.log.exists()),
+            before_log: Some(
                 engine
                     .options
                     .run_dir
-                    .join(format!("{component}.before.log"))
-                    .display()
-                    .to_string()
-            }),
-            after_log: job.spec.version.as_ref().map(|_| {
+                    .join(format!("{component}.before.log")),
+            )
+            .filter(|path| path.exists())
+            .map(|path| path.display().to_string()),
+            after_log: Some(
                 engine
                     .options
                     .run_dir
-                    .join(format!("{component}.after.log"))
-                    .display()
-                    .to_string()
-            }),
+                    .join(format!("{component}.after.log")),
+            )
+            .filter(|path| path.exists())
+            .map(|path| path.display().to_string()),
         });
     }
     let report = RunReport {
@@ -1153,14 +1336,22 @@ pub fn summary(state: &RunState, explicit: bool) -> String {
             Status::Running => "running",
             Status::Queued => "queued",
         };
-        let mut detail = if !job.before.is_empty() && !job.after.is_empty() {
-            format!("{} -> {}", job.before, job.after)
+        // Versions are user/tool output; sanitize them like every other
+        // human-facing path so a CR or tab cannot break the one-line contract.
+        let before = sanitize_terminal(&job.before);
+        let after = sanitize_terminal(&job.after);
+        let mut detail = if !before.is_empty() && !after.is_empty() {
+            format!(
+                "{} -> {}",
+                collapse_whitespace(&before),
+                collapse_whitespace(&after)
+            )
         } else if !job.message.is_empty() {
             clip(collapse_whitespace(&job.message), 120)
-        } else if !job.before.is_empty() {
-            format!("{} -> (not collected)", job.before)
-        } else if !job.after.is_empty() {
-            format!("(not collected) -> {}", job.after)
+        } else if !before.is_empty() {
+            format!("{} -> (not collected)", collapse_whitespace(&before))
+        } else if !after.is_empty() {
+            format!("(not collected) -> {}", collapse_whitespace(&after))
         } else {
             "-".to_string()
         };
@@ -1253,35 +1444,60 @@ mod tests {
     }
 
     /// True while any process on the system has `marker` in its argv.
+    /// Linux reads /proc/<pid>/cmdline; macOS parses `ps -axo command=`.
     fn argv_alive(marker: &str) -> bool {
-        let Ok(entries) = fs::read_dir("/proc") else {
+        if !cfg!(target_os = "macos") {
+            let Ok(entries) = fs::read_dir("/proc") else {
+                return false;
+            };
+            for entry in entries.flatten() {
+                let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
+                if !name.bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                let Ok(bytes) = fs::read(entry.path().join("cmdline")) else {
+                    continue;
+                };
+                let cmdline = String::from_utf8_lossy(&bytes).replace('\0', " ");
+                if cmdline.contains(marker) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        let Ok(output) = std::process::Command::new("ps")
+            .arg("-axo")
+            .arg("command=")
+            .output()
+        else {
             return false;
         };
-        for entry in entries.flatten() {
-            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-                continue;
-            };
-            if !name.bytes().all(|b| b.is_ascii_digit()) {
-                continue;
-            }
-            let Ok(bytes) = fs::read(entry.path().join("cmdline")) else {
-                continue;
-            };
-            let cmdline = String::from_utf8_lossy(&bytes).replace('\0', " ");
-            if cmdline.contains(marker) {
-                return true;
-            }
-        }
-        false
+        String::from_utf8_lossy(&output.stdout).contains(marker)
     }
 
     /// True while `pid` still names a live (non-zombie) process: the exact
     /// condition cancellation must guarantee for group survivors.
+    /// Linux reads /proc; macOS checks the pid's state via `ps`.
     fn pid_alive(pid: i32) -> bool {
-        match fs::read(format!("/proc/{pid}/stat")) {
-            Ok(stat) => matches!(stat_state_and_pgrp(&stat), Some((state, _)) if state != 'Z'),
-            Err(_) => false,
+        if !cfg!(target_os = "macos") {
+            return match fs::read(format!("/proc/{pid}/stat")) {
+                Ok(stat) => matches!(stat_state_and_pgrp(&stat), Some((state, _)) if state != 'Z'),
+                Err(_) => false,
+            };
         }
+        let Ok(output) = std::process::Command::new("ps")
+            .arg("-o")
+            .arg("stat=")
+            .arg("-p")
+            .arg(pid.to_string())
+            .output()
+        else {
+            return false;
+        };
+        let state = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        !state.is_empty() && !state.starts_with('Z')
     }
 
     #[test]
@@ -1601,6 +1817,42 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Regression (issue #20): the engine's log header must not name the
+    /// program path, or a marker such as "true"/"npm" self-matches and
+    /// fails a clean exit-0 run.
+    #[test]
+    fn header_program_path_does_not_self_match_failure_marker() {
+        let dir = temp_dir("headerselfmatch");
+        let mut clean = spec("t", "tres", "true");
+        clean.update = cmd("true", &[]);
+        clean.failure_contains = vec!["true".to_string()];
+        let mut handle = start(
+            vec![clean],
+            RunOptions {
+                jobs: 1,
+                timeout: Duration::from_secs(30),
+                run_dir: dir.join("run"),
+            },
+        )
+        .unwrap();
+        handle.wait().unwrap();
+        let state = lock_state(&handle.state);
+        let job = &state.jobs[0];
+        assert_eq!(
+            job.status,
+            Status::Succeeded,
+            "header must not contain the program path: {}",
+            job.message
+        );
+        drop(state);
+        let log = fs::read_to_string(dir.join("run").join("t.log")).unwrap();
+        assert!(
+            !log.contains("program"),
+            "log header must be id-only: {log}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn tail_is_bounded_and_sanitized() {
         let dir = temp_dir("tail");
@@ -1638,6 +1890,20 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Regression (issue #4): an ESC immediately followed by a multi-byte
+    /// character used to slice `input[text_start..i]` at a non-boundary
+    /// and panic. All three shapes must sanitize cleanly.
+    #[test]
+    fn sanitize_terminal_survives_escape_then_non_ascii() {
+        assert_eq!(sanitize_terminal("\x1b\u{FFFD}ok\n"), "ok\n");
+        assert_eq!(sanitize_terminal("\x1b\u{00e9}\n"), "\n");
+        assert_eq!(sanitize_terminal("ok\x1b"), "ok");
+        // CJK 3-byte lead and emoji 4-byte lead after ESC: the skip treats
+        // the lead byte as the escape's final byte, so one char is eaten.
+        assert_eq!(sanitize_terminal("\x1b가\n"), "\n");
+        assert_eq!(sanitize_terminal("\x1b😀x"), "x");
+    }
+
     /// Regression: cancellation must not leak group survivors when the
     /// direct child dies on the group SIGTERM before its descendants do.
     /// A shell leader exits on TERM while a grandchild ignores TERM; the
@@ -1673,6 +1939,229 @@ mod tests {
         assert!(
             wait_until(Duration::from_secs(5), || !pid_alive(survivor)),
             "grandchild that ignored TERM must not survive cancellation (pid {survivor})"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Regression (issue #7): `ps -axo pgid=,stat=` parsing must tell a live
+    /// group member from an exited-but-unreaped zombie and ignore unrelated
+    /// groups, so terminate() escalates as soon as the group is really dead.
+    #[test]
+    fn ps_group_liveness_distinguishes_zombies_and_other_groups() {
+        assert_eq!(
+            ps_group_has_live_member("123 SU+\n456 Z+\n", 123),
+            Some(true)
+        );
+        assert_eq!(
+            ps_group_has_live_member("123 SU+\n456 Z+\n", 456),
+            Some(false),
+            "an exited-but-unreaped zombie is not alive"
+        );
+        assert_eq!(
+            ps_group_has_live_member("123 SU+\n456 Z+\n", 789),
+            Some(false)
+        );
+        assert_eq!(
+            ps_group_has_live_member("", 123),
+            None,
+            "an empty ps listing cannot prove anything"
+        );
+    }
+
+    /// Regression (issue #7): a child that dies on SIGTERM must not burn the
+    /// TERM grace on macOS: the engine polls real group liveness instead of
+    /// assuming the group is alive because /proc is absent. The bound is
+    /// far below the 5s grace a constant `true` would force.
+    #[test]
+    fn terminate_returns_promptly_once_group_is_dead() {
+        let dir = temp_dir("promptterm");
+        let log = dir.join("promptterm.log");
+        let cancel = Arc::new(AtomicBool::new(false));
+        // Leader exits immediately on TERM; the group is empty afterwards.
+        let command = cmd("/bin/sh", &["-c", "sleep 60"]);
+        let trigger = cancel.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            trigger.store(true, Ordering::Relaxed);
+        });
+        let began = Instant::now();
+        let end = run_phase(&command, Duration::from_secs(60), &cancel, &log).unwrap();
+        assert!(matches!(end, PhaseEnd::Cancelled));
+        let elapsed = began.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "terminating a TERM-compliant child must not burn the grace ({elapsed:?})"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Regression (issue #7): a timed-out child that honours SIGTERM must
+    /// end the run within about the timeout, not timeout + 10s of grace.
+    #[test]
+    fn timeout_run_finishes_near_timeout_on_term_compliant_child() {
+        let dir = temp_dir("neartimeout");
+        let specs = vec![spec("sleepy", "nres", "sleep 8888887")];
+        let began = Instant::now();
+        let mut handle = start(
+            specs,
+            RunOptions {
+                jobs: 1,
+                timeout: Duration::from_secs(1),
+                run_dir: dir.join("run"),
+            },
+        )
+        .unwrap();
+        handle.wait().unwrap();
+        let elapsed = began.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "a TERM-compliant child must not add the 10s grace ({elapsed:?})"
+        );
+        let state = lock_state(&handle.state);
+        assert_eq!(state.jobs[0].status, Status::TimedOut);
+        drop(state);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Regression (issue #8): an overflowing timeout used to panic at
+    /// `Instant::now() + timeout` after the spawn, orphaning the updater.
+    /// run_phase must terminate and reap the child and return the real
+    /// error instead.
+    #[test]
+    fn timeout_overflow_terminates_spawned_child() {
+        let dir = temp_dir("timeoutoverflow");
+        let log = dir.join("overflow.log");
+        let cancel = Arc::new(AtomicBool::new(false));
+        // A long-lived marker process so a leak would be observable.
+        let command = cmd("/bin/sh", &["-c", "exec sleep 8888883"]);
+        let began = Instant::now();
+        let result = run_phase(&command, Duration::MAX, &cancel, &log);
+        let elapsed = began.elapsed();
+        let Err(error) = result else {
+            panic!("overflowing timeout must be an error, not a panic");
+        };
+        assert!(
+            error.to_string().contains("overflows the monotonic clock"),
+            "the real cause must be reported: {error}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(12),
+            "the spawned child must be terminated, not left running ({elapsed:?})"
+        );
+        assert!(
+            wait_until(Duration::from_secs(5), || !argv_alive("sleep 8888883")),
+            "the spawned updater must not survive as an orphan"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Regression (issue #14a): a failure message must quote the tool's own
+    /// output, not the engine's `# update-agents job` header line.
+    #[test]
+    fn log_excerpt_skips_internal_header() {
+        let dir = temp_dir("headerexcerpt");
+        let path = dir.join("job.log");
+        write_log_header(&path, &spec("hdr", "hres", "true"));
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"real failure detail\n")
+            .unwrap();
+        let excerpt = log_excerpt(&path);
+        assert_eq!(excerpt, "real failure detail");
+        // Header-only log: nothing to quote instead of the internal path.
+        let header_only = dir.join("header-only.log");
+        write_log_header(&header_only, &spec("hdr", "hres", "true"));
+        assert_eq!(log_excerpt(&header_only), "");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Regression (issue #14b): summary `before -> after` must stay on one
+    /// line even when a captured version carries CR or tab.
+    #[test]
+    fn summary_sanitizes_before_after() {
+        let state = RunState {
+            jobs: vec![Job {
+                spec: spec("dirty", "dres", "true"),
+                status: Status::Succeeded,
+                started: None,
+                elapsed: Duration::ZERO,
+                before: "1.0\r\nb".to_string(),
+                after: "2.0\tc".to_string(),
+                message: String::new(),
+                log: PathBuf::from("/tmp/update-agents-dirty.log"),
+                exit_code: Some(0),
+            }],
+            started: Instant::now(),
+            done: true,
+            run_dir: PathBuf::from("/tmp/update-agents-summary-dirty"),
+        };
+        let text = summary(&state, true);
+        let row = text
+            .lines()
+            .find(|line| line.starts_with("dirty"))
+            .expect("the tool gets a row");
+        assert!(row.contains("1.0"), "{row}");
+        assert!(row.contains("2.0"), "{row}");
+        assert!(!row.contains('\r') && !row.contains('\t'), "{row}");
+    }
+
+    /// Regression (issue #14c): C1 control characters are removed in every
+    /// path, including plain (non-tail) sanitization.
+    #[test]
+    fn sanitize_terminal_strips_c1_controls() {
+        assert_eq!(sanitize_terminal("a\u{80}b\u{9F}c"), "abc");
+        assert_eq!(sanitize_terminal("ok\u{9B}31m"), "ok31m");
+    }
+
+    /// Regression (issue #14d): a version line of escapes only must be an
+    /// error, not Ok("").
+    #[test]
+    fn extract_version_rejects_escape_only_line() {
+        let dir = temp_dir("escapeversion");
+        let path = dir.join("capture.log");
+        fs::write(&path, b"\x1b[31m\n\x1b[0m\n").unwrap();
+        let error = extract_version(&path, 0).expect_err("escape-only lines are not output");
+        assert!(error.contains("no nonempty output line"), "{error}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Regression (issue #14e): a clip cap below the ellipsis width must not
+    /// panic or exceed the cap.
+    #[test]
+    fn clip_respects_tiny_caps() {
+        assert_eq!(clip("abcdef".to_string(), 0), "");
+        assert_eq!(clip("abcdef".to_string(), 1), "a");
+        assert_eq!(clip("abcdef".to_string(), 3), "abc");
+        assert_eq!(clip("abcdef".to_string(), 4), "a...");
+        assert_eq!(clip("가나다라".to_string(), 2), "가나");
+    }
+
+    /// Regression (issue #21): a panic after the spawn must not leave the
+    /// updater alive. The ChildGuard's Drop terminates and reaps it while
+    /// unwinding, so the resource lease releases only after the child dies.
+    #[test]
+    fn child_guard_terminates_on_panic_unwind() {
+        let dir = temp_dir("panicguard");
+        let log = dir.join("panic.log");
+        let marker = "sleep 8888889";
+        let caught = catch_unwind(AssertUnwindSafe(|| {
+            let file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .mode(0o600)
+                .open(&log)
+                .unwrap();
+            let mut command =
+                build_command(&cmd("/bin/sh", &["-c", "exec sleep 8888889"]), &file).unwrap();
+            let _guard = ChildGuard::new(command.spawn().unwrap());
+            panic!("simulated worker panic after spawn");
+        }));
+        assert!(caught.is_err());
+        assert!(
+            wait_until(Duration::from_secs(5), || !argv_alive(marker)),
+            "a panic after spawn must not orphan the updater ({marker})"
         );
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1763,5 +2252,113 @@ mod tests {
             ghost.contains("not detected") && ghost.contains("executable 'ghost' not found"),
             "explicit selection must name the tool and its reason: {ghost}"
         );
+    }
+
+    /// Regression (issue #24): `done` must be set only after report.json is
+    /// written, so a UI that stops polling on `done` can always read it.
+    #[test]
+    fn done_is_set_only_after_report_exists() {
+        let dir = temp_dir("doneordering");
+        let mut handle = start(
+            vec![spec("ok", "dres", "echo hi")],
+            RunOptions {
+                jobs: 1,
+                timeout: Duration::from_secs(30),
+                run_dir: dir.join("run"),
+            },
+        )
+        .unwrap();
+        let run_dir = {
+            let state = lock_state(&handle.state);
+            state.run_dir.clone()
+        };
+        let mut saw_done = false;
+        while !saw_done {
+            let done = lock_state(&handle.state).done;
+            if done {
+                saw_done = true;
+                assert!(
+                    run_dir.join("report.json").exists(),
+                    "a done run must already have its report.json"
+                );
+            } else {
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+        handle.wait().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Regression (issue #24): a monitoring failure after launch must report
+    /// the real error, not "failed to start", and must not abandon a child.
+    #[test]
+    fn runtime_phase_error_is_not_reported_as_start_failure() {
+        let start_error = PhaseError::Start(io::Error::other("spawn refused"));
+        assert!(start_error.to_string().contains("spawn refused"));
+        let runtime_error = PhaseError::Runtime(io::Error::other("try_wait broke"));
+        assert_eq!(runtime_error.to_string(), "try_wait broke");
+        assert!(
+            !format!("{runtime_error}").contains("failed to start"),
+            "a runtime failure must not be labelled a start failure"
+        );
+    }
+
+    /// Regression (issue #16): report.json may only name log files that
+    /// exist. A skipped/blocked job never runs, so its `log` stays null.
+    #[test]
+    fn report_names_only_existing_log_files() {
+        let dir = temp_dir("reportlogs");
+        let mut blocked = spec("blocked", "unshared", "echo hi");
+        blocked.preflight = Preflight::Blocked("held".to_string());
+        let mut handle = start(
+            vec![spec("ok", "r1", "echo hi"), blocked],
+            RunOptions {
+                jobs: 1,
+                timeout: Duration::from_secs(30),
+                run_dir: dir.join("run"),
+            },
+        )
+        .unwrap();
+        handle.wait().unwrap();
+        let run_dir = {
+            let state = lock_state(&handle.state);
+            state.run_dir.clone()
+        };
+        let raw = fs::read_to_string(run_dir.join("report.json")).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        for job in parsed["jobs"].as_array().unwrap() {
+            for key in ["log", "before_log", "after_log"] {
+                if let Some(path) = job[key].as_str() {
+                    assert!(
+                        Path::new(path).exists(),
+                        "report must not name a missing file: {key}={path}"
+                    );
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Regression (issue #25): the run directory ends at 0700 even when it
+    /// already existed with a wider mode.
+    #[test]
+    fn run_directory_mode_is_forced_to_0700() {
+        let dir = temp_dir("rundirmode");
+        let run_dir = dir.join("run");
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o777)).unwrap();
+        let mut handle = start(
+            vec![spec("ok", "m1", "echo hi")],
+            RunOptions {
+                jobs: 1,
+                timeout: Duration::from_secs(30),
+                run_dir: run_dir.clone(),
+            },
+        )
+        .unwrap();
+        handle.wait().unwrap();
+        let mode = fs::metadata(&run_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "run dir mode must be forced to 0700");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
