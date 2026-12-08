@@ -1227,8 +1227,16 @@ fn run_updates(args: &[OsString], opts: &Options, bg_child: bool, ack_fd: Option
                 let mut err = io::stderr();
                 let _ = writeln!(out);
                 let _ = writeln!(out, "{}", engine::summary(&snap, explicit));
-                let _ = writeln!(err, "update-agents: terminal ui failed: {e}");
-                exit_code(&snap).max(EX_FAILURE)
+                // A hangup during the completion countdown is not a failed
+                // run: the updates already finished. Report the terminal
+                // failure but keep the run's own exit status.
+                if snap.done {
+                    let _ = writeln!(err, "update-agents: terminal closed after the run finished");
+                    exit_code(&snap)
+                } else {
+                    let _ = writeln!(err, "update-agents: terminal ui failed: {e}");
+                    exit_code(&snap).max(EX_FAILURE)
+                }
             }
         }
     } else {
