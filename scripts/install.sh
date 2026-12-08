@@ -5,8 +5,9 @@
 #
 # Cron semantics match "run while the computer is on": a time missed because
 # the machine was off or asleep is skipped, not replayed. Re-running this
-# script is safe: existing update-agents cron lines are replaced, other
-# crontab entries are kept.
+# script is safe: existing update-agents cron lines (matched by the
+# `# update-agents scheduled runs` tail marker) are removed and re-added,
+# other crontab entries are kept.
 set -eu
 
 # Global command: cargo installs to ~/.cargo/bin, which rustup setups
@@ -27,11 +28,25 @@ install -m 644 agents.d/*.json "$data_home/update-agents/agents.d/"
 # resolves $HOME per user. `--bg` detaches, so cron only records the
 # startup acknowledgement.
 marker="# update-agents scheduled runs"
-entry='0 10,12,15,18 * * * PATH="$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin" $HOME/.cargo/bin/update-agents --bg'
+entry='0 10,12,15,18 * * * PATH="$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin" $HOME/.cargo/bin/update-agents --bg # update-agents scheduled runs'
 
 tmp="$(mktemp)"
-crontab -l 2>/dev/null | grep -v "$marker" > "$tmp" || true
-printf '%s\n%s\n' "$marker" "$entry" >> "$tmp"
+# Read the current crontab. "no crontab" is the normal empty case; any other
+# failure must abort BEFORE we write anything back, otherwise installing the
+# (filtered) list would wipe the user's other cron entries.
+if ! crontab_out="$(crontab -l 2>/tmp/update-agents.crontab.err.$$)"; then
+  if grep -q "no crontab" /tmp/update-agents.crontab.err.$$; then
+    crontab_out=""
+  else
+    echo "install.sh: cannot read the current crontab; aborting without changes:" >&2
+    cat /tmp/update-agents.crontab.err.$$ >&2
+    rm -f /tmp/update-agents.crontab.err.$$ "$tmp"
+    exit 1
+  fi
+  rm -f /tmp/update-agents.crontab.err.$$
+fi
+printf '%s\n' "$crontab_out" | grep -v "$marker" > "$tmp" || true
+printf '%s\n' "$entry" >> "$tmp"
 crontab "$tmp"
 rm -f "$tmp"
 
