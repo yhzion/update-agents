@@ -14,7 +14,7 @@ use crate::model::{CommandSpec, Job, Preflight, RunOptions, RunState, Status, To
 use serde::Serialize;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -86,6 +86,10 @@ pub fn start(specs: Vec<ToolSpec>, options: RunOptions) -> io::Result<RunHandle>
         .recursive(true)
         .mode(0o700)
         .create(&options.run_dir)?;
+    // DirBuilder's mode only applies when the directory is created. Force the
+    // final mode so a pre-existing 0775/0777 run directory cannot expose the
+    // captured argv and logs.
+    fs::set_permissions(&options.run_dir, fs::Permissions::from_mode(0o700))?;
     let jobs: Vec<Job> = specs
         .into_iter()
         .map(|spec| {
@@ -709,6 +713,9 @@ fn terminate(child: &mut Child) {
             thread::sleep(Duration::from_millis(20));
         }
     }
+    // A child that outlived the KILL_GRACE wait stays unreaped unless we
+    // explicitly wait for it: Child::drop never reaps. Bound the retry loop,
+    // re-send SIGKILL, then block on the final wait so no zombie is left.
     let reap_deadline = Instant::now() + KILL_GRACE;
     loop {
         match child.try_wait() {
@@ -716,10 +723,16 @@ fn terminate(child: &mut Child) {
             Ok(None) => {}
         }
         if Instant::now() >= reap_deadline {
-            return;
+            break;
         }
         thread::sleep(Duration::from_millis(20));
     }
+    if pid > 0 {
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+    let _ = child.wait();
 }
 
 /// Parses the state and process-group id out of a /proc/<pid>/stat buffer.
@@ -1209,7 +1222,7 @@ struct ReportJob {
     exit_code: Option<i32>,
     elapsed_secs: f64,
     message: String,
-    log: String,
+    log: Option<String>,
     before_log: Option<String>,
     after_log: Option<String>,
 }
@@ -1255,23 +1268,23 @@ fn write_report(engine: &Engine) -> io::Result<()> {
             exit_code: job.exit_code,
             elapsed_secs: job.elapsed.as_secs_f64(),
             message: job.message.clone(),
-            log: job.log.display().to_string(),
-            before_log: job.spec.version.as_ref().map(|_| {
+            log: Some(job.log.display().to_string()).filter(|_| job.log.exists()),
+            before_log: Some(
                 engine
                     .options
                     .run_dir
-                    .join(format!("{component}.before.log"))
-                    .display()
-                    .to_string()
-            }),
-            after_log: job.spec.version.as_ref().map(|_| {
+                    .join(format!("{component}.before.log")),
+            )
+            .filter(|path| path.exists())
+            .map(|path| path.display().to_string()),
+            after_log: Some(
                 engine
                     .options
                     .run_dir
-                    .join(format!("{component}.after.log"))
-                    .display()
-                    .to_string()
-            }),
+                    .join(format!("{component}.after.log")),
+            )
+            .filter(|path| path.exists())
+            .map(|path| path.display().to_string()),
         });
     }
     let report = RunReport {
@@ -2288,5 +2301,64 @@ mod tests {
             !format!("{runtime_error}").contains("failed to start"),
             "a runtime failure must not be labelled a start failure"
         );
+    }
+
+    /// Regression (issue #16): report.json may only name log files that
+    /// exist. A skipped/blocked job never runs, so its `log` stays null.
+    #[test]
+    fn report_names_only_existing_log_files() {
+        let dir = temp_dir("reportlogs");
+        let mut blocked = spec("blocked", "unshared", "echo hi");
+        blocked.preflight = Preflight::Blocked("held".to_string());
+        let mut handle = start(
+            vec![spec("ok", "r1", "echo hi"), blocked],
+            RunOptions {
+                jobs: 1,
+                timeout: Duration::from_secs(30),
+                run_dir: dir.join("run"),
+            },
+        )
+        .unwrap();
+        handle.wait().unwrap();
+        let run_dir = {
+            let state = lock_state(&handle.state);
+            state.run_dir.clone()
+        };
+        let raw = fs::read_to_string(run_dir.join("report.json")).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        for job in parsed["jobs"].as_array().unwrap() {
+            for key in ["log", "before_log", "after_log"] {
+                if let Some(path) = job[key].as_str() {
+                    assert!(
+                        Path::new(path).exists(),
+                        "report must not name a missing file: {key}={path}"
+                    );
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Regression (issue #25): the run directory ends at 0700 even when it
+    /// already existed with a wider mode.
+    #[test]
+    fn run_directory_mode_is_forced_to_0700() {
+        let dir = temp_dir("rundirmode");
+        let run_dir = dir.join("run");
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o777)).unwrap();
+        let mut handle = start(
+            vec![spec("ok", "m1", "echo hi")],
+            RunOptions {
+                jobs: 1,
+                timeout: Duration::from_secs(30),
+                run_dir: run_dir.clone(),
+            },
+        )
+        .unwrap();
+        handle.wait().unwrap();
+        let mode = fs::metadata(&run_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "run dir mode must be forced to 0700");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
