@@ -30,6 +30,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_TIMEOUT_SECS: u64 = 600;
+/// Upper bound for `--timeout`. A per-phase budget past one day is never a
+/// real request, and huge values overflow the engine's `Instant` deadline
+/// arithmetic, so they are rejected as a usage error instead.
+const MAX_TIMEOUT_SECS: u64 = 86_400;
 const ACK_ENV: &str = "UPDATE_AGENTS_ACK_FD";
 const ACK_PREFIX: &str = "READY ";
 const FAIL_PREFIX: &str = "FAIL ";
@@ -232,6 +236,9 @@ fn parse_secs(v: &str, opt: &str) -> Result<u64, String> {
         .map_err(|_| format!("{opt} expects a whole number of seconds, got '{v}'"))?;
     if n == 0 {
         return Err(format!("{opt} must be at least 1"));
+    }
+    if n > MAX_TIMEOUT_SECS {
+        return Err(format!("{opt} must be at most {MAX_TIMEOUT_SECS} seconds"));
     }
     Ok(n)
 }
@@ -1173,7 +1180,8 @@ OPTIONS:
                           stdout is not a terminal, or TERM=dumb)
     --jobs N              Parallel updates. Default: CPU cores, capped at the
                           number of selected agents
-    --timeout SECONDS     Stop an agent update after this long (default 600)
+    --timeout SECONDS     Stop an agent update after this long (default 600,
+                          at most 86400)
     --bg                  Detach this same executable with --plain: the shell
                           returns immediately with PID, report and log paths;
                           output is captured in the run directory
@@ -1327,6 +1335,7 @@ mod tests {
             "updating 4 agent(s), 1 not detected, jobs=4, timeout=600s"
         );
     }
+
     #[test]
     fn offline_gate_exempts_list_and_background_children() {
         // Foreground update run without network: exits quietly.
@@ -1337,5 +1346,21 @@ mod tests {
         assert!(!offline_gate_blocks(Some(9), false, false));
         // Any connectivity lets the run proceed.
         assert!(!offline_gate_blocks(None, false, true));
+    }
+
+    #[test]
+    fn parse_secs_rejects_zero_and_values_above_one_day() {
+        assert_eq!(parse_secs("1", "--timeout"), Ok(1));
+        assert_eq!(parse_secs(" 600 ", "--timeout"), Ok(600));
+        assert_eq!(parse_secs("86400", "--timeout"), Ok(86_400));
+        assert!(parse_secs("0", "--timeout").is_err());
+        assert!(parse_secs("abc", "--timeout").is_err());
+        // One past the bound names the limit in the usage error.
+        assert_eq!(
+            parse_secs("86401", "--timeout"),
+            Err("--timeout must be at most 86400 seconds".to_string())
+        );
+        // u64::MAX used to pass parsing and overflow `Instant + Duration`.
+        assert!(parse_secs("18446744073709551615", "--timeout").is_err());
     }
 }
