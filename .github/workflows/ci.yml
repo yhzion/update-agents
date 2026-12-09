@@ -34,6 +34,14 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - name: Add Git Bash to PATH
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $gitBash = 'C:\Program Files\Git\bin'
+          if (Test-Path -LiteralPath (Join-Path $gitBash 'bash.exe')) {
+            Add-Content -LiteralPath $env:GITHUB_PATH -Value $gitBash
+          }
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
