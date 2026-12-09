@@ -800,9 +800,17 @@ mod windows_tests {
         fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("update-agents.exe");
         let staged = dir.join("staged.exe");
-        let current = std::env::current_exe().unwrap();
-        fs::copy(&current, &exe).unwrap();
-        fs::copy(&current, &staged).unwrap();
+        let built = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("debug")
+            .join("update-agents.exe");
+        let source = if built.is_file() {
+            built
+        } else {
+            std::env::current_exe().unwrap()
+        };
+        fs::copy(&source, &exe).unwrap();
+        fs::copy(&source, &staged).unwrap();
 
         replace_executable(&exe, &staged).expect("replace verified exe");
         verify_binary(&exe).expect("installed exe runs");

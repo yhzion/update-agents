@@ -497,15 +497,15 @@ fn windows_program_extensions() -> Vec<String> {
         .unwrap_or_default()
         .split(';')
         .filter(|part| !part.trim().is_empty())
-        .map(|part| part.trim().to_ascii_uppercase())
+        .map(|part| part.trim().to_ascii_lowercase())
         .collect();
     if extensions.is_empty() {
-        extensions = [".COM", ".EXE", ".BAT", ".CMD"]
+        extensions = [".com", ".exe", ".bat", ".cmd"]
             .into_iter()
             .map(str::to_string)
             .collect();
     }
-    for required in [".EXE", ".CMD", ".BAT"] {
+    for required in [".exe", ".cmd", ".bat"] {
         if !extensions.iter().any(|ext| ext == required) {
             extensions.push(required.to_string());
         }
@@ -1143,7 +1143,11 @@ mod tests {
 
     /// A real executable file the loader can stat; never executed.
     fn fake_exe(dir: &Path, name: &str) -> String {
-        let path = dir.join(name);
+        let path = dir.join(if cfg!(windows) {
+            format!("{name}.exe")
+        } else {
+            name.to_string()
+        });
         fs::write(&path, "#!/bin/sh\nexit 0\n").expect("write test exe");
         #[cfg(unix)]
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod test exe");
