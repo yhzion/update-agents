@@ -271,11 +271,17 @@ catalogue when you need extra `update.args`; the bundled descriptor remains
 method-neutral so it works across installations. This agent updates OpenCode
 itself, not the separate upstream `opencode-native` terminal-client preview.
 
+On native Windows, a standalone `opencode.exe` starts without extra tools, but
+its curl upgrade path needs Git Bash: without Git for Windows or an
+`OPENCODE_GIT_BASH_PATH` override, `opencode upgrade` exits 1 with
+`Git Bash is required to update OpenCode`. That is OpenCode's own installer
+requirement, separate from the Git Bash-only limits of `update-agents` itself.
+
 | Host OS | `update-agents` scope | OpenCode update path |
 |---|---|---|
 | Linux | Full Linux support | `opencode upgrade` in the shell where `opencode` is installed |
 | macOS | Full macOS support | `opencode upgrade` in the shell where `opencode` is installed |
-| Windows | WSL has full support; Git Bash gets only binary/catalogue; native Windows is not an `update-agents` target | Run `opencode upgrade` inside WSL for the supported `update-agents` path. A separate native Windows OpenCode installation can update itself with `opencode upgrade`, but it is not driven by `update-agents`. |
+| Windows | WSL has full support; Git Bash gets only binary/catalogue; native Windows is not an `update-agents` target | Run `opencode upgrade` inside WSL for the supported `update-agents` path. A separate native Windows OpenCode installation can update itself with `opencode upgrade` when Git Bash or `OPENCODE_GIT_BASH_PATH` is available, but it is not driven by `update-agents`. |
 
 ### Add or customize an agent
 
