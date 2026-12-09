@@ -31,9 +31,12 @@ close.
 2. Run the full gate: `cargo fmt --all -- --check`,
    `cargo clippy --all-targets --locked -- -D warnings`,
    `cargo test --locked`, `cargo build --release --locked`.
-3. Install to the workstation: `scripts/install.sh`, then
-   `install -m755 target/release/update-agents ~/.local/bin/update-agents`,
-   `cmp` both copies, and smoke the global command (`--version`, `--list`).
+3. Install to the workstation: `scripts/install.sh`, then confirm
+   `cmp target/release/update-agents ~/.cargo/bin/update-agents` and that
+   `~/.local/bin/update-agents` is still a symlink to the canonical binary,
+   and smoke the global command (`--version`, `--list`). Never `install` a
+   second copy over `~/.local/bin/update-agents`: that replaces the symlink
+   with a regular file and splits the path self-update replaces.
 4. Rehearse the TUI from a tmux PTY with stub descriptors in a temporary
    `--agents-dir` and isolated `XDG_STATE_HOME`.
 5. Commit with the issue reference, push, watch the CI run to green.
