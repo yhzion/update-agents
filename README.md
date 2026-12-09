@@ -87,9 +87,10 @@ when their descriptors use the same resource.
 - An interactive terminal for the TUI. Non-terminal input or output, or
   `TERM=dumb`, selects plain mode automatically.
 
-The bundled commands assume the installation methods listed below. For example,
-OpenCode uses Bun, Kimi CLI and Vibe use uv, and Cline and Crush use npm. Review
-or adapt the catalogue if your tools were installed differently. A tool
+The bundled commands assume the installation methods listed below. OpenCode
+Native v2 runs `opencode upgrade`, which auto-detects the installation method;
+Bun is not required. Kimi CLI and Vibe use uv, and Cline and Crush use npm.
+Review or adapt the catalogue if your tools were installed differently. A tool
 installed through Homebrew is best updated with `brew upgrade <formula>`:
 several vendor updaters replace the Homebrew copy in place, which leaves brew's
 metadata stale until the next `brew upgrade` reconciles it.
@@ -253,6 +254,28 @@ Installation caveats for three of these:
   version directory. Switching node versions moves the global install, so the
   path resolved from cron may differ from your login shell. Point the cron
   `PATH` at the active node version, or install these globally outside nvm.
+
+### OpenCode Native v2 platforms
+
+OpenCode Native v2 itself ships native Linux, macOS, and Windows builds. The
+`opencode` descriptor keeps one cross-platform contract: run `opencode upgrade`
+for the resolved `opencode` executable and probe `opencode --version`. It does
+not force Bun, npm, or another package manager; OpenCode tries to auto-detect
+supported installation methods for the current platform. Bun is not required.
+The descriptor's `npm-global` resource names a concurrency group; it does not
+choose an installation method.
+
+If automatic method detection fails, run `opencode upgrade --method <method>`
+with a method listed by `opencode upgrade --help`. Use a custom `--agents-dir`
+catalogue when you need extra `update.args`; the bundled descriptor remains
+method-neutral so it works across installations. This agent updates OpenCode
+itself, not the separate upstream `opencode-native` terminal-client preview.
+
+| Host OS | `update-agents` scope | OpenCode update path |
+|---|---|---|
+| Linux | Full Linux support | `opencode upgrade` in the shell where `opencode` is installed |
+| macOS | Full macOS support | `opencode upgrade` in the shell where `opencode` is installed |
+| Windows | WSL has full support; Git Bash gets only binary/catalogue; native Windows is not an `update-agents` target | Run `opencode upgrade` inside WSL for the supported `update-agents` path. A separate native Windows OpenCode installation can update itself with `opencode upgrade`, but it is not driven by `update-agents`. |
 
 ### Add or customize an agent
 
