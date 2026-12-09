@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! End-to-end checks for the CLI contract: child PATH, closed stdout,
 //! background exit codes, quiet success, and `--if-idle`.
 //!

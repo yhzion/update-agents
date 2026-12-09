@@ -9,19 +9,22 @@
 mod catalog;
 mod engine;
 mod model;
+mod platform;
 mod selfupdate;
 mod ui;
 
 use crate::engine::RunHandle;
 use crate::model::{Job, Preflight, RunOptions, RunState, Status, ToolSpec};
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File, OpenOptions, Permissions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, IsTerminal, Write};
 use std::net::{SocketAddr, TcpStream};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
-use std::os::unix::process::CommandExt;
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -50,6 +53,11 @@ const EX_OK: i32 = 0;
 const EX_FAILURE: i32 = 1;
 const EX_USAGE: i32 = 2;
 const EX_BLOCKED: i32 = 3;
+
+#[cfg(unix)]
+type AckFd = i32;
+#[cfg(windows)]
+type AckFd = String;
 
 /// User-facing output must never panic when the consumer closes the pipe
 /// (Rust ignores SIGPIPE, so `println!` would panic with EPIPE). Write
@@ -101,6 +109,7 @@ macro_rules! errln {
 static SIG_CANCEL_CELL: AtomicPtr<AtomicBool> = AtomicPtr::new(std::ptr::null_mut());
 static SIG_PENDING: AtomicBool = AtomicBool::new(false);
 
+#[cfg(unix)]
 extern "C" fn on_signal(_sig: libc::c_int) {
     // Idempotent cancellation request only: async-signal-safe atomics, no
     // allocation, no locks, no forced _exit. Repeat signals are no-ops; the
@@ -113,6 +122,7 @@ extern "C" fn on_signal(_sig: libc::c_int) {
     }
 }
 
+#[cfg(unix)]
 fn install_signal_handlers() {
     let handler: extern "C" fn(libc::c_int) = on_signal;
     let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
@@ -122,6 +132,26 @@ fn install_signal_handlers() {
         unsafe {
             libc::sigaction(sig, &action, std::ptr::null_mut());
         }
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn on_windows_console_control(_event: u32) -> i32 {
+    SIG_PENDING.store(true, Ordering::SeqCst);
+    let cell = SIG_CANCEL_CELL.load(Ordering::SeqCst);
+    if !cell.is_null() {
+        unsafe { (*cell).store(true, Ordering::SeqCst) };
+    }
+    1
+}
+
+#[cfg(windows)]
+fn install_signal_handlers() {
+    unsafe {
+        windows_sys::Win32::System::Console::SetConsoleCtrlHandler(
+            Some(on_windows_console_control),
+            1,
+        );
     }
 }
 
@@ -190,17 +220,14 @@ fn parse_args(args: &[OsString]) -> Result<Options, String> {
             i += 1;
             continue;
         }
-        let bytes = raw.as_bytes();
-        if bytes.starts_with(b"--") {
-            if let Some(eq) = bytes.iter().position(|&b| b == b'=') {
-                let name = String::from_utf8_lossy(&bytes[..eq]).into_owned();
-                let value = OsStr::from_bytes(&bytes[eq + 1..]);
+        if text.starts_with("--") {
+            if let Some((name, value)) = long_option_with_value(raw) {
                 match name.as_str() {
                     "--jobs" => o.jobs = Some(parse_count(&value.to_string_lossy(), "--jobs")?),
                     "--timeout" => {
                         o.timeout = Some(parse_secs(&value.to_string_lossy(), "--timeout")?)
                     }
-                    "--agents-dir" => o.agents_dir = Some(dir_value(value)?),
+                    "--agents-dir" => o.agents_dir = Some(dir_value(&value)?),
                     "--help" | "--version" | "--list" | "--dry-run" | "--plain" | "--bg"
                     | "--online" | "--quiet" | "--if-idle" => {
                         return Err(format!("{name} does not take a value"));
@@ -247,6 +274,30 @@ fn parse_args(args: &[OsString]) -> Result<Options, String> {
         i += 1;
     }
     Ok(o)
+}
+
+#[cfg(unix)]
+fn long_option_with_value(raw: &OsStr) -> Option<(String, OsString)> {
+    let bytes = raw.as_bytes();
+    if !bytes.starts_with(b"--") {
+        return None;
+    }
+    let eq = bytes.iter().position(|&b| b == b'=')?;
+    let name = String::from_utf8_lossy(&bytes[..eq]).into_owned();
+    let value = OsStr::from_bytes(&bytes[eq + 1..]).to_os_string();
+    Some((name, value))
+}
+
+#[cfg(windows)]
+fn long_option_with_value(raw: &OsStr) -> Option<(String, OsString)> {
+    let text = raw.to_string_lossy();
+    if !text.starts_with("--") {
+        return None;
+    }
+    let eq = text.find('=')?;
+    let name = text[..eq].to_string();
+    let value = OsString::from(text[eq + 1..].to_string());
+    Some((name, value))
 }
 
 fn arg_value<'a>(args: &'a [OsString], i: usize, opt: &str) -> Result<&'a OsString, String> {
@@ -297,6 +348,7 @@ fn parse_secs(v: &str, opt: &str) -> Result<u64, String> {
 }
 
 /// Expand a leading `~` or `$HOME` in a user-supplied path value only.
+#[cfg(unix)]
 fn expand_home(value: &OsStr) -> PathBuf {
     let bytes = value.as_bytes();
     let home = match std::env::var_os("HOME") {
@@ -319,15 +371,50 @@ fn expand_home(value: &OsStr) -> PathBuf {
     p
 }
 
+#[cfg(windows)]
+fn expand_home(value: &OsStr) -> PathBuf {
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .filter(|h| !h.is_empty());
+    let Some(home) = home else {
+        return PathBuf::from(value);
+    };
+    let home = PathBuf::from(home);
+    let text = value.to_string_lossy();
+    if text == "~" || text == "$HOME" {
+        return home;
+    }
+    if let Some(rest) = text.strip_prefix("~/").or_else(|| text.strip_prefix("~\\")) {
+        return home.join(rest);
+    }
+    if let Some(rest) = text
+        .strip_prefix("$HOME/")
+        .or_else(|| text.strip_prefix("$HOME\\"))
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(value)
+}
+
 // ---------------------------------------------------------------------------
 // Paths
 // ---------------------------------------------------------------------------
 
 fn home_dir() -> Result<PathBuf, String> {
-    match std::env::var_os("HOME") {
-        Some(h) if !h.is_empty() && Path::new(&h).is_absolute() => Ok(PathBuf::from(h)),
-        _ => Err("HOME is not set to an absolute path".to_string()),
+    let vars: &[&str] = if cfg!(windows) {
+        &["USERPROFILE", "HOME"]
+    } else {
+        &["HOME"]
+    };
+    for var in vars {
+        if let Some(h) = std::env::var_os(var) {
+            if !h.is_empty() && Path::new(&h).is_absolute() {
+                return Ok(PathBuf::from(h));
+            }
+        }
     }
+    let names = vars.join(", ");
+    Err(format!("{names} is not set to an absolute path"))
 }
 
 /// XDG lookup with spec-compliant fallback (`empty or relative => default`).
@@ -347,7 +434,7 @@ pub(crate) fn state_dir() -> Result<PathBuf, String> {
 
 fn mkdir_private(path: &Path) -> io::Result<()> {
     fs::create_dir_all(path)?;
-    fs::set_permissions(path, Permissions::from_mode(0o700))
+    platform::set_private_dir_permissions(path)
 }
 
 /// Run directories older than this are removed at startup.
@@ -369,7 +456,7 @@ fn make_run_dir(state_dir: &Path) -> Result<PathBuf, String> {
         std::process::id()
     ));
     fs::create_dir(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    let _ = fs::set_permissions(&dir, Permissions::from_mode(0o700));
+    let _ = platform::set_private_dir_permissions(&dir);
     Ok(dir)
 }
 
@@ -472,14 +559,14 @@ struct RunLock {
     _file: File,
 }
 
+#[cfg(unix)]
 fn acquire_lock(state_dir: &Path) -> io::Result<Option<RunLock>> {
     let path = state_dir.join(LOCK_NAME);
-    let file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(&path)?;
+    let mut options = OpenOptions::new();
+    options.create(true).write(true).truncate(false);
+    use std::os::unix::fs::OpenOptionsExt;
+    options.mode(0o600);
+    let file = options.open(&path)?;
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if rc == 0 {
         Ok(Some(RunLock { _file: file }))
@@ -493,6 +580,61 @@ fn acquire_lock(state_dir: &Path) -> io::Result<Option<RunLock>> {
     }
 }
 
+#[cfg(windows)]
+fn acquire_lock(state_dir: &Path) -> io::Result<Option<RunLock>> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
+    };
+
+    let path = state_dir.join(LOCK_NAME);
+    let file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)?;
+    let _ = platform::set_private_file_permissions(&path);
+    let mut overlapped = unsafe { std::mem::zeroed() };
+    let acquired = unsafe {
+        LockFileEx(
+            file.as_raw_handle().cast(),
+            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+            0,
+            1,
+            0,
+            &mut overlapped,
+        )
+    };
+    if acquired != 0 {
+        Ok(Some(RunLock { _file: file }))
+    } else {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::WouldBlock
+            || err.raw_os_error()
+                == Some(windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION as i32)
+        {
+            Ok(None)
+        } else {
+            Err(err)
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for RunLock {
+    fn drop(&mut self) {
+        let mut overlapped = unsafe { std::mem::zeroed() };
+        unsafe {
+            windows_sys::Win32::Storage::FileSystem::UnlockFileEx(
+                self._file.as_raw_handle().cast(),
+                0,
+                1,
+                0,
+                &mut overlapped,
+            );
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Background detach (--bg)
 // ---------------------------------------------------------------------------
@@ -500,7 +642,10 @@ fn acquire_lock(state_dir: &Path) -> io::Result<Option<RunLock>> {
 /// Launcher side: spawn this same executable detached with `--plain`, wait for
 /// its startup acknowledgement, then report PID + report path. Race-safe: the
 /// ack travels over an anonymous pipe created by this process, never a pidfile.
+#[cfg(unix)]
 fn bg_launch(args: &[OsString]) -> i32 {
+    use std::os::unix::process::CommandExt;
+
     let exe = match std::env::current_exe() {
         Ok(e) => e,
         Err(e) => {
@@ -613,9 +758,103 @@ fn bg_launch(args: &[OsString]) -> i32 {
     }
 }
 
+#[cfg(windows)]
+fn bg_launch(args: &[OsString]) -> i32 {
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => {
+            errln!("update-agents: cannot resolve own executable: {e}");
+            return EX_FAILURE;
+        }
+    };
+
+    let mut child_args: Vec<OsString> = Vec::with_capacity(args.len() + 1);
+    let mut plain = false;
+    for a in args {
+        if a.as_os_str() == OsStr::new("--bg") {
+            continue;
+        }
+        if a.as_os_str() == OsStr::new("--plain") {
+            plain = true;
+        }
+        child_args.push(a.clone());
+    }
+    if !plain {
+        child_args.push(OsString::from("--plain"));
+    }
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let ack_path = std::env::temp_dir().join(format!(
+        "update-agents-ack-{}-{nanos}.txt",
+        std::process::id()
+    ));
+    let ack_fd = ack_path.to_string_lossy().into_owned();
+    let _ = fs::remove_file(&ack_path);
+
+    let mut command = Command::new(&exe);
+    command
+        .args(&child_args)
+        .env(ACK_ENV, &ack_fd)
+        .stdin(Stdio::null());
+    let spawn = command.spawn();
+    let child = match spawn {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = fs::remove_file(&ack_path);
+            errln!("update-agents: cannot start background process: {e}");
+            return EX_FAILURE;
+        }
+    };
+    let pid = child.id();
+    drop(child);
+
+    let ack = read_ack(copy_ack_fd(&ack_fd), Duration::from_secs(ACK_TIMEOUT_SECS));
+    let _ = fs::remove_file(&ack_path);
+
+    match ack.as_deref() {
+        Some(line) if line.starts_with(ACK_PREFIX) => {
+            let dir = line[ACK_PREFIX.len()..].trim();
+            let separator = std::path::MAIN_SEPARATOR;
+            outln!("background update started (pid {pid})");
+            outln!("report: {dir}{separator}{REPORT_NAME}");
+            outln!("log:    {dir}{separator}{SESSION_LOG_NAME}");
+            EX_OK
+        }
+        Some(line) if line.starts_with(FAIL_PREFIX) => {
+            let rest = &line[FAIL_PREFIX.len()..];
+            let (code, message) = match rest.split_once(' ') {
+                Some((code, message)) => code
+                    .parse::<i32>()
+                    .map(|code| (code, message))
+                    .unwrap_or((EX_FAILURE, rest)),
+                None => (EX_FAILURE, rest),
+            };
+            errln!("update-agents: background run failed to start: {message}");
+            match code {
+                EX_FAILURE | EX_USAGE | EX_BLOCKED => code,
+                _ => EX_FAILURE,
+            }
+        }
+        Some(line) => {
+            errln!("update-agents: unexpected background acknowledgement: {line}");
+            EX_FAILURE
+        }
+        None => {
+            errln!(
+                "update-agents: background process (pid {pid}) did not acknowledge startup (it exited early or took too long)"
+            );
+            EX_FAILURE
+        }
+    }
+}
+
 /// Background-child side: read the launcher's acknowledgement until EOF or a
 /// deadline. Returns the first line, or None on EOF-without-data/timeout.
-fn read_ack(fd: libc::c_int, timeout: Duration) -> Option<String> {
+#[cfg(unix)]
+fn read_ack(fd: AckFd, timeout: Duration) -> Option<String> {
     let deadline = Instant::now() + timeout;
     let mut buf = [0u8; 512];
     let mut acc: Vec<u8> = Vec::new();
@@ -659,9 +898,26 @@ fn read_ack(fd: libc::c_int, timeout: Duration) -> Option<String> {
     text.lines().next().map(|l| l.trim_end().to_string())
 }
 
+#[cfg(windows)]
+fn read_ack(path: AckFd, timeout: Duration) -> Option<String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(text) = fs::read_to_string(&path) {
+            if let Some(line) = text.lines().next() {
+                return Some(line.trim_end().to_string());
+            }
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Best-effort single-line ack write, then close. EPIPE (launcher gone) is
 /// ignored so the run continues detached.
-fn bg_send_ack(fd: libc::c_int, line: &str) {
+#[cfg(unix)]
+fn bg_send_ack(fd: AckFd, line: &str) {
     let mut msg = line.as_bytes().to_vec();
     msg.push(b'\n');
     let mut off = 0usize;
@@ -684,9 +940,17 @@ fn bg_send_ack(fd: libc::c_int, line: &str) {
     unsafe { libc::close(fd) };
 }
 
+#[cfg(windows)]
+fn bg_send_ack(path: AckFd, line: &str) {
+    let mut msg = line.as_bytes().to_vec();
+    msg.push(b'\n');
+    let _ = fs::write(path, msg);
+}
+
 /// Mark the inherited ack fd CLOEXEC in the background child so engine-spawned
 /// updater processes never hold the pipe open.
-fn mark_ack_fd_cloexec(fd: libc::c_int) {
+#[cfg(unix)]
+fn mark_ack_fd_cloexec(fd: AckFd) {
     unsafe {
         let flags = libc::fcntl(fd, libc::F_GETFD);
         if flags >= 0 {
@@ -695,13 +959,13 @@ fn mark_ack_fd_cloexec(fd: libc::c_int) {
     }
 }
 
+#[cfg(windows)]
+fn mark_ack_fd_cloexec(_path: AckFd) {}
+
 /// Redirect stdin from /dev/null and stdout/stderr into the private run log.
+#[cfg(unix)]
 fn redirect_stdio(run_dir: &Path) -> io::Result<()> {
-    let log = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(run_dir.join(SESSION_LOG_NAME))?;
+    let log = platform::private_open_append(&run_dir.join(SESSION_LOG_NAME))?;
     let null = File::open("/dev/null")?;
     unsafe {
         if libc::dup2(null.as_raw_fd(), libc::STDIN_FILENO) < 0 {
@@ -714,6 +978,24 @@ fn redirect_stdio(run_dir: &Path) -> io::Result<()> {
             return Err(io::Error::last_os_error());
         }
     }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn redirect_stdio(run_dir: &Path) -> io::Result<()> {
+    use windows_sys::Win32::System::Console::{
+        STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+    };
+
+    let null = File::open("NUL")?;
+    let log = platform::private_open_append(&run_dir.join(SESSION_LOG_NAME))?;
+    unsafe {
+        SetStdHandle(STD_INPUT_HANDLE, null.as_raw_handle().cast());
+        SetStdHandle(STD_OUTPUT_HANDLE, log.as_raw_handle().cast());
+        SetStdHandle(STD_ERROR_HANDLE, log.as_raw_handle().cast());
+    }
+    std::mem::forget(null);
+    std::mem::forget(log);
     Ok(())
 }
 
@@ -958,17 +1240,32 @@ fn spec_lines(s: &ToolSpec, width: usize) -> Vec<String> {
     lines
 }
 
-fn fail_startup(ack_fd: Option<i32>, msg: &str, code: i32) -> i32 {
-    if let Some(fd) = ack_fd {
-        bg_send_ack(fd, &format!("{FAIL_PREFIX}{code} {msg}"));
+fn copy_ack_fd(fd: &AckFd) -> AckFd {
+    #[cfg(unix)]
+    {
+        *fd
+    }
+    #[cfg(windows)]
+    {
+        fd.clone()
+    }
+}
+
+fn copy_optional_ack_fd(ack_fd: &Option<AckFd>) -> Option<AckFd> {
+    ack_fd.as_ref().map(copy_ack_fd)
+}
+
+fn fail_startup(ack_fd: Option<AckFd>, msg: &str, code: i32) -> i32 {
+    if let Some(fd) = &ack_fd {
+        bg_send_ack(copy_ack_fd(fd), &format!("{FAIL_PREFIX}{code} {msg}"));
     }
     errln!("update-agents: {msg}");
     code
 }
 
-fn fail_usage(msg: &str, ack_fd: Option<i32>) -> i32 {
-    if let Some(fd) = ack_fd {
-        bg_send_ack(fd, &format!("{FAIL_PREFIX}{EX_USAGE} {msg}"));
+fn fail_usage(msg: &str, ack_fd: Option<AckFd>) -> i32 {
+    if let Some(fd) = &ack_fd {
+        bg_send_ack(copy_ack_fd(fd), &format!("{FAIL_PREFIX}{EX_USAGE} {msg}"));
     }
     errln!("update-agents: {msg}");
     EX_USAGE
@@ -994,10 +1291,13 @@ fn startup_deadline_exceeded(deadline: Option<Instant>) -> bool {
 /// before option parsing, the catalogue preflight, the engine and the UI
 /// exist: the process is still single-threaded, so no other thread can touch
 /// the environment.
-fn consume_ack_fd_env() -> Option<libc::c_int> {
+fn consume_ack_fd_env() -> Option<AckFd> {
+    #[cfg(unix)]
     let fd = std::env::var(ACK_ENV)
         .ok()
-        .and_then(|v| v.trim().parse::<libc::c_int>().ok());
+        .and_then(|v| v.trim().parse::<AckFd>().ok());
+    #[cfg(windows)]
+    let fd = std::env::var(ACK_ENV).ok().filter(|v| !v.trim().is_empty());
     // SAFETY: single-threaded startup; see the function contract above.
     unsafe { std::env::remove_var(ACK_ENV) };
     fd
@@ -1032,16 +1332,16 @@ fn has_network() -> bool {
 /// Offline gate decision: background children skip it (their launcher already
 /// probed), and list mode never needs the network because it only reads the
 /// local catalogue.
-fn offline_gate_blocks(ack_fd: Option<i32>, list: bool, network: bool) -> bool {
-    ack_fd.is_none() && !list && !network
+fn offline_gate_blocks(ack_fd: bool, list: bool, network: bool) -> bool {
+    !ack_fd && !list && !network
 }
 
 /// True only when the foreground process actually has to probe the network.
 /// List mode reads local files, a background child's launcher already probed,
 /// and `--online` explicitly skips the gate. Keeping this predicate separate
 /// makes the lazy call testable without a real network.
-fn network_probe_required(ack_fd: Option<i32>, list: bool, online: bool) -> bool {
-    ack_fd.is_none() && !list && !online
+fn network_probe_required(ack_fd: bool, list: bool, online: bool) -> bool {
+    !ack_fd && !list && !online
 }
 
 fn real_main() -> i32 {
@@ -1057,7 +1357,10 @@ fn real_main() -> i32 {
         .is_some_and(|a| a.as_os_str() == OsStr::new("self-update"))
     {
         if ack_fd.is_some() {
-            return fail_usage("self-update cannot run as a background child", ack_fd);
+            return fail_usage(
+                "self-update cannot run as a background child",
+                copy_optional_ack_fd(&ack_fd),
+            );
         }
         return match selfupdate::run_self_update() {
             Ok(()) => EX_OK,
@@ -1070,7 +1373,7 @@ fn real_main() -> i32 {
 
     let opts = match parse_args(&args) {
         Ok(o) => o,
-        Err(e) => return fail_usage(&e, ack_fd),
+        Err(e) => return fail_usage(&e, copy_optional_ack_fd(&ack_fd)),
     };
     if opts.help {
         outln!("update-agents {PKG_VERSION} - update AI coding agents in parallel\n");
@@ -1091,9 +1394,9 @@ fn real_main() -> i32 {
     // network loss after launch is the updaters' own failure to handle.
     // List mode (--list/--dry-run) also skips it: printing the catalogue reads
     // local files only, so an offline machine still gets the list.
-    let probe_network = network_probe_required(ack_fd, opts.list, opts.online);
+    let probe_network = network_probe_required(ack_fd.is_some(), opts.list, opts.online);
     let network = if probe_network { has_network() } else { false };
-    if offline_gate_blocks(ack_fd, opts.list, network || opts.online) {
+    if offline_gate_blocks(ack_fd.is_some(), opts.list, network || opts.online) {
         outln!("update-agents: no network access; exiting without updates");
         return EX_OK;
     }
@@ -1101,10 +1404,16 @@ fn real_main() -> i32 {
     let bg_child = ack_fd.is_some();
     if opts.bg && !bg_child {
         if opts.list {
-            return fail_usage("--bg cannot be combined with --list/--dry-run", ack_fd);
+            return fail_usage(
+                "--bg cannot be combined with --list/--dry-run",
+                copy_optional_ack_fd(&ack_fd),
+            );
         }
         if opts.if_idle {
-            return fail_usage("--if-idle cannot be combined with --bg", ack_fd);
+            return fail_usage(
+                "--if-idle cannot be combined with --bg",
+                copy_optional_ack_fd(&ack_fd),
+            );
         }
         return bg_launch(&args);
     }
@@ -1127,9 +1436,9 @@ fn wants_tui(opts: &Options, bg_child: bool) -> bool {
 /// driving. Every failure path exits before any update can run; background
 /// children also refuse to admit update work once the launcher's
 /// acknowledgement window has passed.
-fn run_updates(args: &[OsString], opts: &Options, bg_child: bool, ack_fd: Option<i32>) -> i32 {
-    if let Some(fd) = ack_fd {
-        mark_ack_fd_cloexec(fd);
+fn run_updates(args: &[OsString], opts: &Options, bg_child: bool, ack_fd: Option<AckFd>) -> i32 {
+    if let Some(fd) = &ack_fd {
+        mark_ack_fd_cloexec(copy_ack_fd(fd));
     }
 
     // Background admission window: the launcher stops listening for the
@@ -1146,11 +1455,17 @@ fn run_updates(args: &[OsString], opts: &Options, bg_child: bool, ack_fd: Option
     // Catalogue load precedes lock/update and selection validation.
     let specs = match catalog::load(opts.agents_dir.as_deref()) {
         Ok(s) => s,
-        Err(e) => return fail_startup(ack_fd, &format!("catalogue load failed: {e}"), EX_USAGE),
+        Err(e) => {
+            return fail_startup(
+                copy_optional_ack_fd(&ack_fd),
+                &format!("catalogue load failed: {e}"),
+                EX_USAGE,
+            );
+        }
     };
 
     if startup_deadline_exceeded(bg_admission_deadline) {
-        return fail_startup(ack_fd, window_msg, EX_FAILURE);
+        return fail_startup(copy_optional_ack_fd(&ack_fd), window_msg, EX_FAILURE);
     }
 
     let unknown: Vec<String> = opts
@@ -1198,7 +1513,11 @@ fn run_updates(args: &[OsString], opts: &Options, bg_child: bool, ack_fd: Option
         return EX_OK;
     }
     if selected.is_empty() {
-        return fail_startup(ack_fd, "no agent definitions found", EX_USAGE);
+        return fail_startup(
+            copy_optional_ack_fd(&ack_fd),
+            "no agent definitions found",
+            EX_USAGE,
+        );
     }
 
     // New-version notice / optional y/N self-update, before any updater runs:
@@ -1219,7 +1538,7 @@ fn run_updates(args: &[OsString], opts: &Options, bg_child: bool, ack_fd: Option
 
     let state_dir = match state_dir() {
         Ok(d) => d,
-        Err(e) => return fail_startup(ack_fd, &e, EX_FAILURE),
+        Err(e) => return fail_startup(copy_optional_ack_fd(&ack_fd), &e, EX_FAILURE),
     };
     // The lock file lives in the state directory, so the directory must
     // exist first. Run directories are created only further down, after the
@@ -1248,14 +1567,20 @@ fn run_updates(args: &[OsString], opts: &Options, bg_child: bool, ack_fd: Option
                 EX_FAILURE,
             );
         }
-        Err(e) => return fail_startup(ack_fd, &format!("run lock: {e}"), EX_FAILURE),
+        Err(e) => {
+            return fail_startup(
+                copy_optional_ack_fd(&ack_fd),
+                &format!("run lock: {e}"),
+                EX_FAILURE,
+            );
+        }
     };
 
     // Last admission gate: once engine::start returns, updater commands
     // execute. Neither a lapsed launcher window nor a shutdown signal that
     // arrived during preflight may launch new work.
     if startup_deadline_exceeded(bg_admission_deadline) {
-        return fail_startup(ack_fd, window_msg, EX_FAILURE);
+        return fail_startup(copy_optional_ack_fd(&ack_fd), window_msg, EX_FAILURE);
     }
     if SIG_PENDING.load(Ordering::SeqCst) {
         return fail_startup(
@@ -1270,7 +1595,7 @@ fn run_updates(args: &[OsString], opts: &Options, bg_child: bool, ack_fd: Option
 
     let run_dir = match make_run_dir(&state_dir) {
         Ok(d) => d,
-        Err(e) => return fail_startup(ack_fd, &e, EX_FAILURE),
+        Err(e) => return fail_startup(copy_optional_ack_fd(&ack_fd), &e, EX_FAILURE),
     };
 
     // Background child captures all output in the private run directory
@@ -1280,7 +1605,11 @@ fn run_updates(args: &[OsString], opts: &Options, bg_child: bool, ack_fd: Option
         if let Err(e) = redirect_stdio(&run_dir) {
             // Nothing was written into the run directory yet.
             let _ = fs::remove_dir_all(&run_dir);
-            return fail_startup(ack_fd, &format!("cannot attach run log: {e}"), EX_FAILURE);
+            return fail_startup(
+                copy_optional_ack_fd(&ack_fd),
+                &format!("cannot attach run log: {e}"),
+                EX_FAILURE,
+            );
         }
     }
 
@@ -1293,14 +1622,23 @@ fn run_updates(args: &[OsString], opts: &Options, bg_child: bool, ack_fd: Option
         },
     ) {
         Ok(h) => h,
-        Err(e) => return fail_startup(ack_fd, &format!("engine start failed: {e}"), EX_FAILURE),
+        Err(e) => {
+            return fail_startup(
+                copy_optional_ack_fd(&ack_fd),
+                &format!("engine start failed: {e}"),
+                EX_FAILURE,
+            );
+        }
     };
     publish_cancel(&handle.cancel);
 
     // Startup acknowledgement goes out only now: catalogue loaded, lock held,
     // engine running. The launcher reports this as a real start, not a spawn.
-    if let Some(fd) = ack_fd {
-        bg_send_ack(fd, &format!("{ACK_PREFIX}{}", run_dir.display()));
+    if let Some(fd) = &ack_fd {
+        bg_send_ack(
+            copy_ack_fd(fd),
+            &format!("{ACK_PREFIX}{}", run_dir.display()),
+        );
     }
 
     let tui = wants_tui(opts, bg_child);
@@ -1528,28 +1866,28 @@ mod tests {
     #[test]
     fn offline_gate_exempts_list_and_background_children() {
         // Foreground update run without network: exits quietly.
-        assert!(offline_gate_blocks(None, false, false));
+        assert!(offline_gate_blocks(false, false, false));
         // --list/--dry-run read only the local catalogue; they must print.
-        assert!(!offline_gate_blocks(None, true, false));
+        assert!(!offline_gate_blocks(false, true, false));
         // A background child's launcher already probed the network.
-        assert!(!offline_gate_blocks(Some(9), false, false));
+        assert!(!offline_gate_blocks(true, false, false));
         // Any connectivity lets the run proceed.
-        assert!(!offline_gate_blocks(None, false, true));
+        assert!(!offline_gate_blocks(false, false, true));
     }
 
     #[test]
     fn network_probe_is_required_only_for_foreground_updates() {
-        assert!(network_probe_required(None, false, false));
+        assert!(network_probe_required(false, false, false));
         assert!(
-            !network_probe_required(None, true, false),
+            !network_probe_required(false, true, false),
             "--list must not probe"
         );
         assert!(
-            !network_probe_required(Some(9), false, false),
+            !network_probe_required(true, false, false),
             "a background child's launcher already probed"
         );
         assert!(
-            !network_probe_required(None, false, true),
+            !network_probe_required(false, false, true),
             "--online must skip the probe"
         );
     }

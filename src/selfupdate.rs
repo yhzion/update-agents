@@ -10,7 +10,6 @@
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -222,7 +221,7 @@ fn install_asset(release: &Value, tag: &str, latest: &Version) -> Result<(), Str
                 expected.trim()
             ));
         }
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))
+        crate::platform::set_executable_permissions(&tmp)
             .map_err(|e| format!("cannot mark {} executable: {e}", tmp.display()))?;
         replace_executable(&exe, &tmp)
     })();
@@ -322,6 +321,7 @@ fn verify_binary_with_timeout(path: &Path, timeout: Duration) -> Result<(), Stri
     }
 }
 
+#[cfg(unix)]
 fn spawn_version(path: &Path) -> std::io::Result<std::process::Child> {
     const ATTEMPTS: u32 = 20;
     let mut attempt = 0;
@@ -333,6 +333,7 @@ fn spawn_version(path: &Path) -> std::io::Result<std::process::Child> {
             .stderr(Stdio::null())
             .spawn()
         {
+            #[cfg(unix)]
             Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && attempt < ATTEMPTS => {
                 attempt += 1;
                 std::thread::sleep(Duration::from_millis(10));
@@ -340,6 +341,16 @@ fn spawn_version(path: &Path) -> std::io::Result<std::process::Child> {
             other => return other,
         }
     }
+}
+
+#[cfg(windows)]
+fn spawn_version(path: &Path) -> std::io::Result<std::process::Child> {
+    Command::new(path)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
 }
 
 /// `<exe>.bak` sits beside the executable so restoring is a same-directory
@@ -368,12 +379,7 @@ fn create_staging_file(dir: &Path) -> Result<PathBuf, String> {
             ".update-agents.{}.{nanos}.{attempt}.tmp",
             std::process::id()
         ));
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-        {
+        match crate::platform::private_open_create(&path) {
             Ok(_) => return Ok(path),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => {
@@ -571,6 +577,7 @@ mod tests {
     }
 
     /// Unique scratch directory for tests that touch the file system.
+    #[cfg(unix)]
     fn scratch(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -585,6 +592,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn install_path_resolves_symlinks_and_rejects_missing_files() {
         let dir = scratch("resolve");
         let real = dir.join("update-agents");
@@ -605,7 +613,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn staging_file_is_exclusive_private_and_fresh() {
+        use std::os::unix::fs::PermissionsExt;
+
         let dir = scratch("staging");
         let first = create_staging_file(&dir).expect("create staging file");
         let meta = fs::metadata(&first).expect("stat staging file");
@@ -621,6 +632,7 @@ mod tests {
     }
 
     /// Write an executable shell stub; `body` runs when invoked.
+    #[cfg(unix)]
     fn stub(dir: &Path, name: &str, body: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt as _;
 
@@ -631,6 +643,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn verify_binary_requires_a_clean_version_exit() {
         let dir = scratch("verify");
         assert!(verify_binary(&stub(&dir, "good", "exit 0")).is_ok());
@@ -640,6 +653,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
     #[test]
+    #[cfg(unix)]
     fn verify_binary_gives_up_when_the_binary_hangs() {
         let dir = scratch("verify-timeout");
         let slow = stub(&dir, "slow", "sleep 20");
@@ -657,6 +671,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn verify_binary_retries_while_a_writer_is_still_attached() {
         let dir = scratch("busy");
         let path = stub(&dir, "busy", "exit 0");
@@ -674,6 +689,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn replace_executable_keeps_the_old_binary_when_the_staged_one_is_broken() {
         let dir = scratch("replace-reject");
         let exe = stub(&dir, "update-agents", "exit 0");
@@ -689,6 +705,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn replace_executable_installs_a_verified_binary_and_drops_the_backup() {
         let dir = scratch("replace-ok");
         let exe = stub(&dir, "update-agents", "exit 0");
@@ -703,6 +720,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn replace_executable_restores_the_backup_when_the_new_binary_fails() {
         let dir = scratch("replace-restore");
         let exe = stub(&dir, "update-agents", "exit 0");
