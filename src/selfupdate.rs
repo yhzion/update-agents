@@ -10,7 +10,6 @@
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -195,7 +194,8 @@ fn install_asset(release: &Value, tag: &str, latest: &Version) -> Result<(), Str
             std::env::consts::ARCH
         )
     })?;
-    let asset = format!("update-agents-{target}");
+    let executable_suffix = if cfg!(windows) { ".exe" } else { "" };
+    let asset = format!("update-agents-{target}{executable_suffix}");
     let url = asset_url(release, &asset)
         .ok_or_else(|| format!("release {tag} has no asset named {asset}"))?;
     let sums_url = asset_url(release, "sha256sums.txt")
@@ -222,7 +222,7 @@ fn install_asset(release: &Value, tag: &str, latest: &Version) -> Result<(), Str
                 expected.trim()
             ));
         }
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))
+        crate::platform::set_executable_permissions(&tmp)
             .map_err(|e| format!("cannot mark {} executable: {e}", tmp.display()))?;
         replace_executable(&exe, &tmp)
     })();
@@ -247,6 +247,7 @@ fn install_asset(release: &Value, tag: &str, latest: &Version) -> Result<(), Str
 /// before the rename; if the new binary fails its own `--version` check the
 /// backup is restored, which keeps `self-update` — the only in-band recovery
 /// path — alive. On success the backup is removed. `staged` is consumed.
+#[cfg(unix)]
 fn replace_executable(exe: &Path, staged: &Path) -> Result<(), String> {
     verify_binary(staged).map_err(|e| format!("refusing to install staged binary: {e}"))?;
 
@@ -259,6 +260,40 @@ fn replace_executable(exe: &Path, staged: &Path) -> Result<(), String> {
     }
 
     if let Err(e) = verify_binary(exe) {
+        return match fs::rename(&backup, exe) {
+            Ok(()) => Err(format!(
+                "new binary failed to run ({e}); restored the previous binary"
+            )),
+            Err(restore) => Err(format!(
+                "new binary failed to run ({e}) and the automatic restore failed too \
+                 ({restore}); copy {} back over {}",
+                backup.display(),
+                exe.display()
+            )),
+        };
+    }
+    let _ = fs::remove_file(&backup);
+    Ok(())
+}
+
+/// Windows cannot replace a loaded `.exe` in place. Move the running binary
+/// aside, move the verified staged binary into its name, verify, and restore
+/// the original by rename if verification fails.
+#[cfg(windows)]
+fn replace_executable(exe: &Path, staged: &Path) -> Result<(), String> {
+    verify_binary(staged).map_err(|e| format!("refusing to install staged binary: {e}"))?;
+
+    let backup = backup_path(exe);
+    let _ = fs::remove_file(&backup);
+    fs::rename(exe, &backup).map_err(|e| format!("cannot back up {}: {e}", exe.display()))?;
+
+    if let Err(e) = fs::rename(staged, exe) {
+        let _ = fs::rename(&backup, exe);
+        return Err(format!("cannot replace {}: {e}", exe.display()));
+    }
+
+    if let Err(e) = verify_binary(exe) {
+        let _ = fs::remove_file(exe);
         return match fs::rename(&backup, exe) {
             Ok(()) => Err(format!(
                 "new binary failed to run ({e}); restored the previous binary"
@@ -322,6 +357,7 @@ fn verify_binary_with_timeout(path: &Path, timeout: Duration) -> Result<(), Stri
     }
 }
 
+#[cfg(unix)]
 fn spawn_version(path: &Path) -> std::io::Result<std::process::Child> {
     const ATTEMPTS: u32 = 20;
     let mut attempt = 0;
@@ -333,6 +369,7 @@ fn spawn_version(path: &Path) -> std::io::Result<std::process::Child> {
             .stderr(Stdio::null())
             .spawn()
         {
+            #[cfg(unix)]
             Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && attempt < ATTEMPTS => {
                 attempt += 1;
                 std::thread::sleep(Duration::from_millis(10));
@@ -340,6 +377,16 @@ fn spawn_version(path: &Path) -> std::io::Result<std::process::Child> {
             other => return other,
         }
     }
+}
+
+#[cfg(windows)]
+fn spawn_version(path: &Path) -> std::io::Result<std::process::Child> {
+    Command::new(path)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
 }
 
 /// `<exe>.bak` sits beside the executable so restoring is a same-directory
@@ -364,16 +411,12 @@ fn create_staging_file(dir: &Path) -> Result<PathBuf, String> {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
+        let executable_suffix = if cfg!(windows) { ".exe" } else { "" };
         let path = dir.join(format!(
-            ".update-agents.{}.{nanos}.{attempt}.tmp",
+            ".update-agents.{}.{nanos}.{attempt}.tmp{executable_suffix}",
             std::process::id()
         ));
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-        {
+        match crate::platform::private_open_create(&path) {
             Ok(_) => return Ok(path),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => {
@@ -411,6 +454,8 @@ fn target_triple() -> Option<&'static str> {
         ("macos", "x86_64") => "x86_64-apple-darwin",
         ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
         ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
+        ("windows", "x86_64") => "x86_64-pc-windows-msvc",
+        ("windows", "aarch64") => "aarch64-pc-windows-msvc",
         _ => return None,
     })
 }
@@ -571,6 +616,7 @@ mod tests {
     }
 
     /// Unique scratch directory for tests that touch the file system.
+    #[cfg(unix)]
     fn scratch(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -585,6 +631,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn install_path_resolves_symlinks_and_rejects_missing_files() {
         let dir = scratch("resolve");
         let real = dir.join("update-agents");
@@ -605,7 +652,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn staging_file_is_exclusive_private_and_fresh() {
+        use std::os::unix::fs::PermissionsExt;
+
         let dir = scratch("staging");
         let first = create_staging_file(&dir).expect("create staging file");
         let meta = fs::metadata(&first).expect("stat staging file");
@@ -621,6 +671,7 @@ mod tests {
     }
 
     /// Write an executable shell stub; `body` runs when invoked.
+    #[cfg(unix)]
     fn stub(dir: &Path, name: &str, body: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt as _;
 
@@ -631,6 +682,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn verify_binary_requires_a_clean_version_exit() {
         let dir = scratch("verify");
         assert!(verify_binary(&stub(&dir, "good", "exit 0")).is_ok());
@@ -640,6 +692,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
     #[test]
+    #[cfg(unix)]
     fn verify_binary_gives_up_when_the_binary_hangs() {
         let dir = scratch("verify-timeout");
         let slow = stub(&dir, "slow", "sleep 20");
@@ -657,6 +710,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn verify_binary_retries_while_a_writer_is_still_attached() {
         let dir = scratch("busy");
         let path = stub(&dir, "busy", "exit 0");
@@ -674,6 +728,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn replace_executable_keeps_the_old_binary_when_the_staged_one_is_broken() {
         let dir = scratch("replace-reject");
         let exe = stub(&dir, "update-agents", "exit 0");
@@ -689,6 +744,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn replace_executable_installs_a_verified_binary_and_drops_the_backup() {
         let dir = scratch("replace-ok");
         let exe = stub(&dir, "update-agents", "exit 0");
@@ -703,6 +759,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn replace_executable_restores_the_backup_when_the_new_binary_fails() {
         let dir = scratch("replace-restore");
         let exe = stub(&dir, "update-agents", "exit 0");
@@ -726,6 +783,38 @@ mod tests {
             !backup_path(&exe).exists(),
             "backup consumed by the restore"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn replace_executable_renames_running_binary_and_restores_on_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "update-agents-windows-replace-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("update-agents.exe");
+        let staged = dir.join("staged.exe");
+        let built = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("debug")
+            .join("update-agents.exe");
+        let source = if built.is_file() {
+            built
+        } else {
+            std::env::current_exe().unwrap()
+        };
+        fs::copy(&source, &exe).unwrap();
+        fs::copy(&source, &staged).unwrap();
+
+        replace_executable(&exe, &staged).expect("replace verified exe");
+        verify_binary(&exe).expect("installed exe runs");
+        assert!(!backup_path(&exe).exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

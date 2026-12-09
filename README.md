@@ -8,7 +8,7 @@
   <img src="https://img.shields.io/badge/version-0.1.7-06B6D4" alt="Version 0.1.7">
   <img src="https://img.shields.io/badge/Rust-2024-DEA584?logo=rust" alt="Rust edition 2024">
   <img src="https://img.shields.io/badge/TUI-Ratatui-06B6D4" alt="Ratatui terminal interface">
-  <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS-4B5563" alt="Linux and macOS">
+  <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-4B5563" alt="Linux, macOS, and Windows">
 </p>
 
 <p align="center">
@@ -70,9 +70,11 @@ when their descriptors use the same resource.
 
 - Linux or macOS. Process inspection uses `/proc` on Linux and `ps` on macOS;
   execution relies on Unix process groups, signals, and file locking.
-- Windows through WSL (a Linux userland). Git Bash gets the binary and
-  catalogue, but `/proc` inspection is limited and the installer prints a
-  `schtasks` line instead of registering cron.
+- Native Windows. Process trees use Job Objects, cancellation uses console
+  events, locking uses `LockFileEx`, executable shims honor `PATHEXT`, and
+  `scripts/install.ps1` registers `schtasks`. Windows through WSL is also
+  supported. Git Bash can run prebuilt binaries and install catalogue files,
+  but `scripts/install.ps1` is the native Windows installer.
 - A Rust toolchain with Cargo and edition 2024 support to build from source.
 - The coding CLIs you want to update, already installed and configured.
 - Any updater dependencies required by their descriptors, such as `npm`, `bun`,
@@ -103,6 +105,18 @@ For a one-step setup — the binary, bundled catalogue, and daily cron runs at
 ```bash
 ./scripts/install.sh
 ```
+
+On native Windows PowerShell:
+
+```powershell
+.\scripts\install.ps1
+```
+
+`scripts/install.ps1` installs `update-agents.exe` under `$CARGO_HOME\bin`
+(`~\.cargo\bin` by default), creates `~\.local\bin\update-agents.cmd`, installs
+the bundled catalogue, and registers four daily `schtasks` entries. It uses
+`%XDG_DATA_HOME%` when set to an absolute path, falling back to
+`~\.local\share`. On Unix, `scripts/install.sh` uses cron.
 
 The script installs one canonical binary at `$CARGO_HOME/bin/update-agents`
 (`~/.cargo/bin` by default) and links `~/.local/bin/update-agents` to it,
@@ -148,8 +162,8 @@ cargo run --locked -- --agents-dir ./agents.d --list
 
 ## Updating update-agents
 
-Releases ship prebuilt binaries for macOS (arm64, x86_64) and Linux (x86_64,
-aarch64). Update in place:
+Releases ship prebuilt binaries for macOS (arm64, x86_64), Linux (x86_64,
+aarch64), and Windows (x86_64 MSVC). Update in place:
 
 ```bash
 update-agents self-update
@@ -281,7 +295,7 @@ requirement, separate from the Git Bash-only limits of `update-agents` itself.
 |---|---|---|
 | Linux | Full Linux support | `opencode upgrade` in the shell where `opencode` is installed |
 | macOS | Full macOS support | `opencode upgrade` in the shell where `opencode` is installed |
-| Windows | WSL has full support; Git Bash gets only binary/catalogue; native Windows is not an `update-agents` target | Run `opencode upgrade` inside WSL for the supported `update-agents` path. A separate native Windows OpenCode installation can update itself with `opencode upgrade` when Git Bash or `OPENCODE_GIT_BASH_PATH` is available, but it is not driven by `update-agents`. |
+| Windows | Full native Windows and WSL support; Git Bash has narrower installer/runtime coverage | On native Windows run `opencode upgrade`; OpenCode's curl updater needs Git Bash or `OPENCODE_GIT_BASH_PATH`. In WSL run `opencode upgrade` inside WSL. |
 
 ### Add or customize an agent
 

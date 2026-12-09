@@ -22,16 +22,23 @@ jobs:
         include:
           - os: macos-latest
             target: aarch64-apple-darwin
+            extension: ""
           - os: macos-latest
             target: x86_64-apple-darwin
+            extension: ""
           # Pin the -gnu builds to ubuntu-22.04 (glibc 2.35): these binaries
           # link glibc dynamically, and ubuntu-latest (24.04, glibc 2.39) would
           # raise the floor past Ubuntu 22.04, Debian 12 (2.36) and RHEL 9
           # (2.34). The aarch64 cross build links against the same host libc.
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
+            extension: ""
           - os: ubuntu-22.04
             target: aarch64-unknown-linux-gnu
+            extension: ""
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            extension: .exe
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -47,11 +54,11 @@ jobs:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
         run: cargo build --locked --release --target ${{ matrix.target }}
       - name: Stage binary
-        run: cp "target/${{ matrix.target }}/release/update-agents" "update-agents-${{ matrix.target }}"
+        run: cp "target/${{ matrix.target }}/release/update-agents${{ matrix.extension }}" "update-agents-${{ matrix.target }}${{ matrix.extension }}"
       - uses: actions/upload-artifact@v4
         with:
           name: update-agents-${{ matrix.target }}
-          path: update-agents-${{ matrix.target }}
+          path: update-agents-${{ matrix.target }}${{ matrix.extension }}
           if-no-files-found: error
 
   release:

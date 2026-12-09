@@ -16,11 +16,14 @@
 
 use std::collections::HashMap;
 use std::env;
-use std::ffi::{CString, OsStr, OsString};
+#[cfg(unix)]
+use std::ffi::CString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -42,7 +45,7 @@ const GIT_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 const GIT_CHECK_POLL: Duration = Duration::from_millis(10);
 const GIT_STDOUT_CAP: usize = 64 * 1024;
 const GIT_STDERR_CAP: usize = 4 * 1024;
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 const CMDLINE_CAP: usize = 64 * 1024;
 /// Bound for the whole `ps` process table on macOS. Real tables run to a few
 /// hundred KiB; a table larger than this is reported as truncated and the
@@ -437,6 +440,7 @@ pub(crate) fn child_path() -> Option<OsString> {
 /// for another class resolves here and then fails to start, so it is not
 /// reported as found. Directories are searchable, never runnable, so they
 /// never qualify.
+#[cfg(unix)]
 fn is_executable_file(path: &Path) -> bool {
     match fs::metadata(path) {
         Ok(md) if md.is_file() => {}
@@ -449,13 +453,20 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+#[cfg(windows)]
+fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|md| md.is_file())
+}
+
 /// Resolve a program reference to an absolute, non-canonicalized path.
 /// Path-like values (~, $HOME, absolute) are used as authored; bare names are
 /// looked up in PATH and the known bin dirs. Symlink paths are kept as-is so
 /// in-place upgrades keep working through the same symlink. `Ok(None)` means
 /// "not found"; `Err` marks the definition itself invalid.
+#[cfg(unix)]
 fn resolve_program(value: &str) -> io::Result<Option<PathBuf>> {
-    if value.contains('/') {
+    let has_path_separator = value.contains('/') || (cfg!(windows) && value.contains('\\'));
+    if has_path_separator {
         let path = match expand_home(value) {
             Some(path) => path,
             None => PathBuf::from(value),
@@ -474,6 +485,84 @@ fn resolve_program(value: &str) -> io::Result<Option<PathBuf>> {
     for dir in program_search_dirs() {
         let candidate = dir.join(value);
         if is_executable_file(&candidate) {
+            return Ok(Some(candidate));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(windows)]
+fn windows_program_extensions() -> Vec<String> {
+    let mut extensions: Vec<String> = env::var("PATHEXT")
+        .unwrap_or_default()
+        .split(';')
+        .filter(|part| !part.trim().is_empty())
+        .map(|part| part.trim().to_ascii_lowercase())
+        .collect();
+    if extensions.is_empty() {
+        extensions = [".com", ".exe", ".bat", ".cmd"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+    }
+    for required in [".exe", ".cmd", ".bat"] {
+        if !extensions.iter().any(|ext| ext == required) {
+            extensions.push(required.to_string());
+        }
+    }
+    extensions
+}
+
+#[cfg(windows)]
+fn windows_program_candidates(base: &Path) -> Vec<PathBuf> {
+    if base.extension().is_some() {
+        return vec![base.to_path_buf()];
+    }
+    let base_os = base.as_os_str().to_os_string();
+    windows_program_extensions()
+        .into_iter()
+        .map(|extension| {
+            let mut candidate = base_os.clone();
+            candidate.push(extension);
+            PathBuf::from(candidate)
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+fn windows_find_in_dir(dir: &Path, value: &str) -> Option<PathBuf> {
+    let base = dir.join(value);
+    windows_program_candidates(&base)
+        .into_iter()
+        .find(|candidate| is_executable_file(candidate))
+}
+
+#[cfg(windows)]
+fn resolve_program(value: &str) -> io::Result<Option<PathBuf>> {
+    let has_path_separator = value.contains('/') || value.contains('\\');
+    if has_path_separator {
+        let path = match expand_home(value) {
+            Some(path) => path,
+            None => PathBuf::from(value),
+        };
+        if !path.is_absolute() {
+            return Err(invalid(format!(
+                "program '{value}' looks like a path but is not absolute; use ~, $HOME or an absolute path"
+            )));
+        }
+        if path.extension().is_some() {
+            return Ok(if is_executable_file(&path) {
+                Some(path)
+            } else {
+                None
+            });
+        }
+        return Ok(windows_program_candidates(&path)
+            .into_iter()
+            .find(|candidate| is_executable_file(candidate)));
+    }
+    for dir in program_search_dirs() {
+        if let Some(candidate) = windows_find_in_dir(&dir, value) {
             return Ok(Some(candidate));
         }
     }
@@ -636,9 +725,14 @@ fn check_process_absent(patterns: &[String]) -> Option<String> {
     check_process_absent_ps(patterns)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn check_process_absent(patterns: &[String]) -> Option<String> {
     check_process_absent_procfs(patterns)
+}
+
+#[cfg(windows)]
+fn check_process_absent(_patterns: &[String]) -> Option<String> {
+    Some("process_absent: process inspection is not implemented on Windows".to_string())
 }
 
 /// macOS has no `/proc`; the process table comes from
@@ -769,7 +863,7 @@ fn scan_ps_table(out: &[u8], truncated: bool, own_uid: u32, patterns: &[String])
 }
 
 /// Linux implementation: `/proc/<pid>/cmdline` walk.
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn check_process_absent_procfs(patterns: &[String]) -> Option<String> {
     let own_uid = match fs::metadata("/proc/self") {
         Ok(md) => md.uid(),
@@ -835,7 +929,7 @@ fn check_process_absent_procfs(patterns: &[String]) -> Option<String> {
 
 /// A command line rendered for pattern matching, plus whether the read
 /// stopped at `CMDLINE_CAP` with bytes still unread.
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 struct Cmdline {
     joined: String,
     truncated: bool,
@@ -845,7 +939,7 @@ struct Cmdline {
 /// configured literals match within a single argument. Reads at most
 /// `CMDLINE_CAP` bytes and reports only then-truncation: a command line that
 /// ends exactly at the cap is complete.
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn read_cmdline(dir: &Path) -> io::Result<Cmdline> {
     let mut file = fs::File::open(dir.join("cmdline"))?;
     let mut buf = Vec::with_capacity(1024);
@@ -998,6 +1092,7 @@ fn one_line(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1006,8 +1101,10 @@ mod tests {
     /// `process_absent` scans the machine-wide process table, so a live probe
     /// spawned by one test is visible to every other. Serialize the tests that
     /// depend on that shared state.
+    #[cfg(unix)]
     static PROCESS_TABLE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    #[cfg(unix)]
     fn lock_process_table() -> std::sync::MutexGuard<'static, ()> {
         PROCESS_TABLE.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -1046,8 +1143,13 @@ mod tests {
 
     /// A real executable file the loader can stat; never executed.
     fn fake_exe(dir: &Path, name: &str) -> String {
-        let path = dir.join(name);
+        let path = dir.join(if cfg!(windows) {
+            format!("{name}.exe")
+        } else {
+            name.to_string()
+        });
         fs::write(&path, "#!/bin/sh\nexit 0\n").expect("write test exe");
+        #[cfg(unix)]
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod test exe");
         path.to_str().expect("utf8 temp path").to_string()
     }
@@ -1246,6 +1348,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn process_absent_without_match_is_safe() {
         let _process_table = lock_process_table();
         let dir = TempDir::new("proc").expect("temp dir");
@@ -1265,7 +1368,7 @@ mod tests {
     /// A command line longer than `CMDLINE_CAP` cannot be inspected in full,
     /// so a pattern that appears only past the cap must still block. Before
     /// #46 the retained prefix was matched and the check reported ready.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn process_absent_fails_closed_when_cmdline_exceeds_the_cap() {
         let _process_table = lock_process_table();
@@ -1549,6 +1652,7 @@ mod tests {
     }
 
     /// A descriptor whose only check looks for `token` in a command line.
+    #[cfg(unix)]
     fn write_process_absent_spec(dir: &Path, exe: &str, token: &str) {
         let mut def = descriptor_json("live", exe);
         def["checks"] =
@@ -1559,6 +1663,7 @@ mod tests {
     /// Spawns `/bin/sh -c "sleep 20; sleep 20 # <token>"`, so the token sits
     /// in the shell's own argv. Two commands keep the shell alive as the
     /// parent; a single one would be exec'd away and the token with it.
+    #[cfg(unix)]
     fn spawn_live_probe(token: &str) -> std::process::Child {
         Command::new("/bin/sh")
             .arg("-c")
@@ -1571,6 +1676,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn process_absent_blocks_on_live_matching_process() {
         let _process_table = lock_process_table();
         let dir = TempDir::new("proc-live").expect("temp dir");
@@ -1619,6 +1725,7 @@ mod tests {
     /// `access(X_OK)` and a later `spawn` judge it, not by "some exec bit
     /// is set" (#14). The owner of a `0o010` file cannot run it.
     #[test]
+    #[cfg(unix)]
     fn exec_bit_of_another_permission_class_is_not_executable() {
         let dir = TempDir::new("exec-class").expect("temp dir");
         let path = dir.path().join("tool");
@@ -1650,6 +1757,7 @@ mod tests {
     /// `join_captured` gives up on a reader that is still blocked at the
     /// deadline instead of hanging, and reports it as a failure (#14).
     #[test]
+    #[cfg(unix)]
     fn join_captured_abandons_a_reader_past_its_deadline() {
         // A socket pair with the peer kept open never reaches EOF.
         let (reader, peer) = std::os::unix::net::UnixStream::pair().expect("socket pair");
@@ -1694,6 +1802,7 @@ mod tests {
     /// reaped, the pipe never reaches EOF, and the reader join must still
     /// return at its deadline instead of hanging the loader forever.
     #[test]
+    #[cfg(unix)]
     fn reader_join_survives_a_grandchild_holding_the_pipe() {
         let dir = TempDir::new("held-pipe").expect("temp dir");
         let pid_file = dir.path().join("grandchild.pid");
@@ -1740,5 +1849,49 @@ mod tests {
         // Release the abandoned readers by ending exactly this grandchild,
         // so their threads exit with the test.
         unsafe { libc::kill(grandchild, libc::SIGKILL) };
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn pathext_finds_cmd_and_bat_shims() {
+        let dir = env::temp_dir().join(format!("update-agents-pathext-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("npm.cmd"), "@echo off\r\n").unwrap();
+        fs::write(dir.join("bun.bat"), "@echo off\r\n").unwrap();
+        fs::write(dir.join("tool.exe"), b"").unwrap();
+
+        assert_eq!(
+            windows_find_in_dir(&dir, "npm")
+                .unwrap()
+                .file_name()
+                .unwrap(),
+            "npm.cmd"
+        );
+        assert_eq!(
+            windows_find_in_dir(&dir, "bun")
+                .unwrap()
+                .file_name()
+                .unwrap(),
+            "bun.bat"
+        );
+        assert_eq!(
+            windows_find_in_dir(&dir, "tool")
+                .unwrap()
+                .file_name()
+                .unwrap(),
+            "tool.exe"
+        );
+        assert_eq!(
+            windows_find_in_dir(&dir, "npm")
+                .unwrap()
+                .extension()
+                .unwrap(),
+            "cmd"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -9,10 +9,10 @@
 # `# update-agents scheduled runs` tail marker) are removed and re-added,
 # other crontab entries are kept.
 #
-# Platforms: Linux and macOS schedule through crontab. Windows has no cron,
-# so WSL (a Linux userland) is the supported Windows path and Git Bash only
-# gets the binary and catalogue; the script prints a `schtasks` line for
-# Windows and skips scheduling elsewhere when `crontab` is missing.
+# Platforms: Linux and macOS schedule through crontab. Native Windows uses
+# scripts/install.ps1 with `schtasks`. Windows through WSL can use this POSIX
+# installer inside WSL. Git Bash can install binary/catalogue only when its
+# Unix tools are present; this script prints a `schtasks` hint on Git Bash.
 set -eu
 
 case "$(uname -s 2>/dev/null || echo unknown)" in

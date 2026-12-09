@@ -12,9 +12,9 @@
 
 use crate::model::{CommandSpec, Job, Preflight, RunOptions, RunState, Status, ToolSpec};
 use serde::Serialize;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -29,8 +29,10 @@ const POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// Hard wall-clock bound for a single version probe.
 const VERSION_TIMEOUT: Duration = Duration::from_secs(15);
 /// SIGTERM grace before SIGKILL escalation.
+#[cfg(unix)]
 const TERM_GRACE: Duration = Duration::from_secs(5);
 /// SIGKILL reap grace before giving up on an unkillable child.
+#[cfg(unix)]
 const KILL_GRACE: Duration = Duration::from_secs(5);
 /// Version output is captured on disk; at most this much is read back.
 const MAX_VERSION_BYTES: usize = 64 * 1024;
@@ -92,14 +94,10 @@ impl RunHandle {
 /// their terminal skipped/blocked status without execution, and launches
 /// the bounded worker pool.
 pub fn start(specs: Vec<ToolSpec>, options: RunOptions) -> io::Result<RunHandle> {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&options.run_dir)?;
-    // DirBuilder's mode only applies when the directory is created. Force the
-    // final mode so a pre-existing 0775/0777 run directory cannot expose the
-    // captured argv and logs.
-    fs::set_permissions(&options.run_dir, fs::Permissions::from_mode(0o700))?;
+    fs::create_dir_all(&options.run_dir)?;
+    // Force the final private mode where the platform supports it so a
+    // pre-existing permissive run directory cannot expose captured argv/logs.
+    crate::platform::set_private_dir_permissions(&options.run_dir)?;
     let jobs: Vec<Job> = specs
         .into_iter()
         .map(|spec| {
@@ -640,14 +638,10 @@ fn run_phase(
     cancel: &AtomicBool,
     out_path: &Path,
 ) -> Result<PhaseEnd, PhaseError> {
-    let file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(out_path)
-        .map_err(PhaseError::Start)?;
+    let file = crate::platform::private_open_append(out_path).map_err(PhaseError::Start)?;
     let mut command = build_command(cmd, &file).map_err(PhaseError::Start)?;
-    let mut guard = ChildGuard::new(command.spawn().map_err(PhaseError::Start)?);
+    let child = command.spawn().map_err(PhaseError::Start)?;
+    let mut guard = ChildGuard::new(child).map_err(PhaseError::Start)?;
     let Some(deadline) = Instant::now().checked_add(timeout) else {
         // An absurd timeout must not panic after the child exists: the
         // guard terminates and reaps it on drop, so the real error is
@@ -704,11 +698,27 @@ fn log_exceeded(path: &Path) -> bool {
 /// still runs. `disarm` is called on the paths that already handled it.
 struct ChildGuard {
     child: Option<Child>,
+    #[cfg(windows)]
+    job: Option<crate::platform::ChildJob>,
 }
 
 impl ChildGuard {
-    fn new(child: Child) -> Self {
-        Self { child: Some(child) }
+    fn new(child: Child) -> io::Result<Self> {
+        #[cfg(windows)]
+        let job = match crate::platform::ChildJob::assign(&child) {
+            Ok(job) => Some(job),
+            Err(error) => {
+                let mut child = child;
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        };
+        Ok(Self {
+            child: Some(child),
+            #[cfg(windows)]
+            job,
+        })
     }
 
     fn child(&mut self) -> &mut Child {
@@ -723,6 +733,10 @@ impl ChildGuard {
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
+            #[cfg(windows)]
+            if let Some(job) = &self.job {
+                job.terminate();
+            }
             terminate(&mut child);
         }
     }
@@ -734,6 +748,7 @@ impl Drop for ChildGuard {
 /// not end it while descendants are still running. The child stays unreaped
 /// until every group signal has been delivered: an unreaped child pins its
 /// pid, so `-pid` can never reach a recycled, unrelated process group.
+#[cfg(unix)]
 fn terminate(child: &mut Child) {
     let pid = child.id() as i32;
     if pid > 0 {
@@ -774,9 +789,17 @@ fn terminate(child: &mut Child) {
     let _ = child.wait();
 }
 
+#[cfg(windows)]
+fn terminate(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Parses the state and process-group id out of a /proc/<pid>/stat buffer.
 /// comm (field 2) may contain spaces and parentheses, so parsing resumes
 /// after its final ')'. Returns None when the buffer cannot be parsed.
+#[cfg(unix)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn stat_state_and_pgrp(stat: &[u8]) -> Option<(char, i32)> {
     let comm_end = stat.iter().rposition(|&byte| byte == b')')?;
     let rest = std::str::from_utf8(&stat[comm_end + 1..]).ok()?;
@@ -792,17 +815,20 @@ fn stat_state_and_pgrp(stat: &[u8]) -> Option<(char, i32)> {
 /// dead. Linux reads /proc; macOS (no /proc) parses `ps -axo pgid=,stat=`.
 /// When neither can be consulted the group is reported alive so callers
 /// fall back to the full time-bounded grace instead of escalating early.
+#[cfg(unix)]
 fn group_alive(pgid: i32) -> bool {
-    if cfg!(target_os = "macos") {
-        return group_alive_ps(pgid);
+    #[cfg(target_os = "macos")]
+    {
+        group_alive_ps(pgid)
     }
-    if cfg!(not(target_os = "macos")) {
-        return group_alive_proc(pgid);
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        group_alive_proc(pgid)
     }
-    true
 }
 
 /// /proc-backed group liveness for Linux.
+#[cfg(all(unix, not(target_os = "macos")))]
 fn group_alive_proc(pgid: i32) -> bool {
     let Ok(entries) = fs::read_dir("/proc") else {
         return true;
@@ -827,6 +853,7 @@ fn group_alive_proc(pgid: i32) -> bool {
 
 /// `ps`-backed group liveness for macOS. A failed `ps` invocation reports
 /// the group alive so terminate() keeps the full time-bounded grace.
+#[cfg(target_os = "macos")]
 fn group_alive_ps(pgid: i32) -> bool {
     let output = std::process::Command::new("ps")
         .args(["-axo", "pgid=,stat="])
@@ -844,6 +871,7 @@ fn group_alive_ps(pgid: i32) -> bool {
 /// (e.g. `123 SU+`); zombies (state `Z`) are already dead and do not count
 /// as alive. Returns None when no line parsed: an empty or unreadable
 /// listing cannot prove the group dead, so the caller keeps the grace.
+#[cfg(all(unix, any(target_os = "macos", test)))]
 fn ps_group_has_live_member(text: &str, pgid: i32) -> Option<bool> {
     let mut scanned = 0usize;
     for line in text.lines() {
@@ -862,10 +890,67 @@ fn ps_group_has_live_member(text: &str, pgid: i32) -> Option<bool> {
     (scanned > 0).then_some(false)
 }
 
+#[cfg(unix)]
+fn base_command(program: &Path) -> Command {
+    Command::new(program)
+}
+
+#[cfg(windows)]
+fn base_command(program: &Path) -> Command {
+    let is_batch = program.extension().is_some_and(|extension| {
+        extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
+    });
+    if is_batch {
+        let mut command = Command::new("cmd.exe");
+        command.arg("/C").arg(program);
+        // cmd.exe silently refuses to run batch files without SystemRoot
+        // (exit 1, no output at all), so batch dispatch guarantees the
+        // variable for the child instead of trusting the launcher's
+        // environment.
+        if let Some(root) = system_root_for_children() {
+            command.env("SystemRoot", root);
+        }
+        command
+    } else {
+        Command::new(program)
+    }
+}
+
+/// The `SystemRoot` value batch dispatch must guarantee: the inherited
+/// `SystemRoot` (or `windir`), or the parent of the real system directory
+/// when a launcher cleared the environment. Every real shell, service, and
+/// the Task Scheduler set it; this only covers programmatic launchers that
+/// cleared it, where the failure would otherwise be a silent exit 1.
+#[cfg(windows)]
+fn system_root_for_children() -> Option<std::ffi::OsString> {
+    std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("windir"))
+        .or_else(system_root_from_api)
+}
+
+/// Derives the Windows directory from `GetSystemDirectoryW` (`...\System32`
+/// or `...\SysWow64`), whose parent is the real SystemRoot even for a 32-bit
+/// process redirected into SysWOW64.
+#[cfg(windows)]
+fn system_root_from_api() -> Option<std::ffi::OsString> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    let mut buf = [0u16; 260];
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+    if len == 0 || len as usize >= buf.len() {
+        return None;
+    }
+    let dir = PathBuf::from(std::ffi::OsString::from_wide(&buf[..len as usize]));
+    dir.parent().map(|parent| parent.as_os_str().to_os_string())
+}
+
 fn build_command(cmd: &CommandSpec, out: &File) -> io::Result<Command> {
     let program: PathBuf = {
         let raw = Path::new(&cmd.program);
-        if raw.is_absolute() || !cmd.program.contains('/') {
+        let has_path_separator =
+            cmd.program.contains('/') || (cfg!(windows) && cmd.program.contains('\\'));
+        if raw.is_absolute() || !has_path_separator {
             PathBuf::from(&cmd.program)
         } else {
             // Relative path with a separator: resolve against our current
@@ -875,7 +960,7 @@ fn build_command(cmd: &CommandSpec, out: &File) -> io::Result<Command> {
     };
     let stdout_file = out.try_clone()?;
     let stderr_file = out.try_clone()?;
-    let mut command = Command::new(program);
+    let mut command = base_command(&program);
     command
         .args(&cmd.args)
         .stdin(Stdio::null())
@@ -885,6 +970,7 @@ fn build_command(cmd: &CommandSpec, out: &File) -> io::Result<Command> {
     if let Some(path) = crate::catalog::child_path() {
         command.env("PATH", path);
     }
+    #[cfg(unix)]
     unsafe {
         command.pre_exec(|| {
             if libc::setpgid(0, 0) != 0 {
@@ -908,12 +994,7 @@ fn neutral_cwd() -> PathBuf {
 }
 
 fn write_log_header(path: &Path, spec: &ToolSpec) {
-    if let Ok(mut file) = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(path)
-    {
+    if let Ok(mut file) = crate::platform::private_open_append(path) {
         // Deliberately no argv or program echo: exact argv lives in
         // report.json, and echoing the program path would let a
         // `failure_contains` marker that names the program (e.g. "true",
@@ -1167,6 +1248,7 @@ fn describe_exit(exit_status: &ExitStatus) -> String {
     if let Some(code) = exit_status.code() {
         return format!("exit {code}");
     }
+    #[cfg(unix)]
     if let Some(sig) = exit_status.signal() {
         return format!("signal {sig}");
     }
@@ -1424,7 +1506,7 @@ pub fn summary(state: &RunState, explicit: bool) -> String {
     out
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicU32;
@@ -1521,23 +1603,27 @@ mod tests {
     /// condition cancellation must guarantee for group survivors.
     /// Linux reads /proc; macOS checks the pid's state via `ps`.
     fn pid_alive(pid: i32) -> bool {
-        if !cfg!(target_os = "macos") {
-            return match fs::read(format!("/proc/{pid}/stat")) {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            match fs::read(format!("/proc/{pid}/stat")) {
                 Ok(stat) => matches!(stat_state_and_pgrp(&stat), Some((state, _)) if state != 'Z'),
                 Err(_) => false,
-            };
+            }
         }
-        let Ok(output) = std::process::Command::new("ps")
-            .arg("-o")
-            .arg("stat=")
-            .arg("-p")
-            .arg(pid.to_string())
-            .output()
-        else {
-            return false;
-        };
-        let state = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        !state.is_empty() && !state.starts_with('Z')
+        #[cfg(target_os = "macos")]
+        {
+            let Ok(output) = std::process::Command::new("ps")
+                .arg("-o")
+                .arg("stat=")
+                .arg("-p")
+                .arg(pid.to_string())
+                .output()
+            else {
+                return false;
+            };
+            let state = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            !state.is_empty() && !state.starts_with('Z')
+        }
     }
 
     #[test]
@@ -2182,20 +2268,16 @@ mod tests {
     /// updater alive. The ChildGuard's Drop terminates and reaps it while
     /// unwinding, so the resource lease releases only after the child dies.
     #[test]
+    #[cfg(unix)]
     fn child_guard_terminates_on_panic_unwind() {
         let dir = temp_dir("panicguard");
         let log = dir.join("panic.log");
         let marker = "sleep 8888889";
         let caught = catch_unwind(AssertUnwindSafe(|| {
-            let file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .mode(0o600)
-                .open(&log)
-                .unwrap();
+            let file = crate::platform::private_open_append(&log).unwrap();
             let mut command =
                 build_command(&cmd("/bin/sh", &["-c", "exec sleep 8888889"]), &file).unwrap();
-            let _guard = ChildGuard::new(command.spawn().unwrap());
+            let _guard = ChildGuard::new(command.spawn().unwrap()).unwrap();
             panic!("simulated worker panic after spawn");
         }));
         assert!(caught.is_err());
@@ -2382,7 +2464,10 @@ mod tests {
     /// Regression (issue #25): the run directory ends at 0700 even when it
     /// already existed with a wider mode.
     #[test]
+    #[cfg(unix)]
     fn run_directory_mode_is_forced_to_0700() {
+        use std::os::unix::fs::PermissionsExt;
+
         let dir = temp_dir("rundirmode");
         let run_dir = dir.join("run");
         fs::create_dir_all(&run_dir).unwrap();
@@ -2467,5 +2552,110 @@ mod tests {
         );
         drop(state);
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    fn ping_pids() -> Vec<u32> {
+        let output = std::process::Command::new("tasklist")
+            .args(["/FI", "IMAGENAME eq PING.EXE", "/FO", "CSV", "/NH"])
+            .output();
+        let Ok(output) = output else {
+            return Vec::new();
+        };
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|line| line.contains("PING.EXE"))
+            .filter_map(|line| {
+                line.split(',')
+                    .nth(1)?
+                    .trim_matches('"')
+                    .parse::<u32>()
+                    .ok()
+            })
+            .collect()
+    }
+
+    fn wait_until_windows(timeout: Duration, mut predicate: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if predicate() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn windows_job_object_terminates_descendants_on_timeout() {
+        let dir =
+            std::env::temp_dir().join(format!("update-agents-windows-job-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("out.log");
+        let _ = fs::File::create(&out);
+        let baseline = ping_pids();
+        let command = CommandSpec {
+            program: "cmd.exe".to_string(),
+            args: vec!["/C".to_string(), "ping -n 100 127.0.0.1 >NUL".to_string()],
+        };
+        let cancel = AtomicBool::new(false);
+        let phase =
+            run_phase(&command, Duration::from_millis(500), &cancel, &out).expect("run ping");
+        assert!(matches!(phase, PhaseEnd::TimedOut), "unexpected phase end");
+        let no_new_ping = wait_until_windows(Duration::from_secs(5), || {
+            ping_pids().into_iter().all(|pid| baseline.contains(&pid))
+        });
+        assert!(no_new_ping, "descendant ping process survived timeout");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_batch_shims_run_through_cmd() {
+        let dir = std::env::temp_dir().join(format!(
+            "update-agents-windows-batch-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let shim = dir.join("shim.cmd");
+        fs::write(&shim, "@echo off\r\necho shim-ok\r\n").unwrap();
+        let out = dir.join("out.log");
+        let _ = fs::File::create(&out);
+        let command = CommandSpec {
+            program: shim.to_string_lossy().into_owned(),
+            args: Vec::new(),
+        };
+        let cancel = AtomicBool::new(false);
+        let phase =
+            run_phase(&command, Duration::from_secs(10), &cancel, &out).expect("run batch shim");
+        assert!(matches!(phase, PhaseEnd::Exit(_)));
+        let output = fs::read_to_string(&out).unwrap();
+        assert!(output.contains("shim-ok"), "output: {output}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Without SystemRoot, cmd.exe exits 1 with no output at all when asked
+    /// to run a batch file; the batch dispatch must always supply one.
+    #[test]
+    fn batch_dispatch_guarantees_system_root() {
+        let root = system_root_for_children().expect("SystemRoot resolves on Windows");
+        assert!(!root.is_empty());
+    }
+
+    #[test]
+    fn system_root_api_fallback_is_the_windows_directory() {
+        let root = system_root_from_api().expect("GetSystemDirectoryW resolves on Windows");
+        let path = PathBuf::from(root);
+        assert!(path.is_dir(), "{} is not a directory", path.display());
+        assert!(
+            path.join("System32").is_dir() || path.join("SysWow64").is_dir(),
+            "{} does not look like the Windows directory",
+            path.display()
+        );
     }
 }
