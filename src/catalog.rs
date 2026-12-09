@@ -463,6 +463,7 @@ fn is_executable_file(path: &Path) -> bool {
 /// looked up in PATH and the known bin dirs. Symlink paths are kept as-is so
 /// in-place upgrades keep working through the same symlink. `Ok(None)` means
 /// "not found"; `Err` marks the definition itself invalid.
+#[cfg(unix)]
 fn resolve_program(value: &str) -> io::Result<Option<PathBuf>> {
     let has_path_separator = value.contains('/') || (cfg!(windows) && value.contains('\\'));
     if has_path_separator {
@@ -484,6 +485,84 @@ fn resolve_program(value: &str) -> io::Result<Option<PathBuf>> {
     for dir in program_search_dirs() {
         let candidate = dir.join(value);
         if is_executable_file(&candidate) {
+            return Ok(Some(candidate));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(windows)]
+fn windows_program_extensions() -> Vec<String> {
+    let mut extensions: Vec<String> = env::var("PATHEXT")
+        .unwrap_or_default()
+        .split(';')
+        .filter(|part| !part.trim().is_empty())
+        .map(|part| part.trim().to_ascii_uppercase())
+        .collect();
+    if extensions.is_empty() {
+        extensions = [".COM", ".EXE", ".BAT", ".CMD"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+    }
+    for required in [".EXE", ".CMD", ".BAT"] {
+        if !extensions.iter().any(|ext| ext == required) {
+            extensions.push(required.to_string());
+        }
+    }
+    extensions
+}
+
+#[cfg(windows)]
+fn windows_program_candidates(base: &Path) -> Vec<PathBuf> {
+    if base.extension().is_some() {
+        return vec![base.to_path_buf()];
+    }
+    let base_os = base.as_os_str().to_os_string();
+    windows_program_extensions()
+        .into_iter()
+        .map(|extension| {
+            let mut candidate = base_os.clone();
+            candidate.push(extension);
+            PathBuf::from(candidate)
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+fn windows_find_in_dir(dir: &Path, value: &str) -> Option<PathBuf> {
+    let base = dir.join(value);
+    windows_program_candidates(&base)
+        .into_iter()
+        .find(|candidate| is_executable_file(candidate))
+}
+
+#[cfg(windows)]
+fn resolve_program(value: &str) -> io::Result<Option<PathBuf>> {
+    let has_path_separator = value.contains('/') || value.contains('\\');
+    if has_path_separator {
+        let path = match expand_home(value) {
+            Some(path) => path,
+            None => PathBuf::from(value),
+        };
+        if !path.is_absolute() {
+            return Err(invalid(format!(
+                "program '{value}' looks like a path but is not absolute; use ~, $HOME or an absolute path"
+            )));
+        }
+        if path.extension().is_some() {
+            return Ok(if is_executable_file(&path) {
+                Some(path)
+            } else {
+                None
+            });
+        }
+        return Ok(windows_program_candidates(&path)
+            .into_iter()
+            .find(|candidate| is_executable_file(candidate)));
+    }
+    for dir in program_search_dirs() {
+        if let Some(candidate) = windows_find_in_dir(&dir, value) {
             return Ok(Some(candidate));
         }
     }
@@ -1766,5 +1845,49 @@ mod tests {
         // Release the abandoned readers by ending exactly this grandchild,
         // so their threads exit with the test.
         unsafe { libc::kill(grandchild, libc::SIGKILL) };
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn pathext_finds_cmd_and_bat_shims() {
+        let dir = env::temp_dir().join(format!("update-agents-pathext-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("npm.cmd"), "@echo off\r\n").unwrap();
+        fs::write(dir.join("bun.bat"), "@echo off\r\n").unwrap();
+        fs::write(dir.join("tool.exe"), b"").unwrap();
+
+        assert_eq!(
+            windows_find_in_dir(&dir, "npm")
+                .unwrap()
+                .file_name()
+                .unwrap(),
+            "npm.cmd"
+        );
+        assert_eq!(
+            windows_find_in_dir(&dir, "bun")
+                .unwrap()
+                .file_name()
+                .unwrap(),
+            "bun.bat"
+        );
+        assert_eq!(
+            windows_find_in_dir(&dir, "tool")
+                .unwrap()
+                .file_name()
+                .unwrap(),
+            "tool.exe"
+        );
+        assert_eq!(
+            windows_find_in_dir(&dir, "npm")
+                .unwrap()
+                .extension()
+                .unwrap(),
+            "cmd"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

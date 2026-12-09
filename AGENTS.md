@@ -43,13 +43,17 @@ close.
 
 ## Platform care
 
-Linux and macOS are supported directly (macOS gets `ps`-based process
-inspection). Windows runs through WSL; Git Bash gets the binary and catalogue
-but no scheduling. Keep `scripts/install.sh` POSIX `sh`, keep Homebrew bin
-dirs (`/opt/homebrew/bin`, `/usr/local/bin`) on the cron PATH, and never assume
-`/proc` outside Linux or `ps` outside macOS. Tools that may be installed via
-Homebrew need their README caveat; a vendored updater that blindly re-installs
-into a package-manager prefix must be checked against a brew install.
+Linux, macOS, and native Windows are supported directly (macOS gets `ps`-based
+process inspection; Windows uses Job Objects, `LockFileEx`, console events,
+`PATHEXT`, `schtasks`, and rename-aside self-update). Windows through WSL is
+also supported. Git Bash can run prebuilt binaries and install catalogue files
+but has narrower installer/runtime coverage. Keep `scripts/install.sh` POSIX
+`sh`, keep `scripts/install.ps1` PowerShell-compatible, keep Homebrew bin dirs
+(`/opt/homebrew/bin`, `/usr/local/bin`) on the cron PATH, and never assume
+`/proc` outside Linux, `ps` outside macOS, or Unix file permissions/signals
+outside Unix. Tools that may be installed via Homebrew need their README
+caveat; a vendored updater that blindly re-installs into a package-manager
+prefix must be checked against a brew install.
 
 CI runs on the workstation `update-agents-ws` runner and the Mac
 `update-agents-mac` runner (systemd user unit and launchd agent). Both must be

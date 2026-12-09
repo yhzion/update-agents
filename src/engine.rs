@@ -799,6 +799,7 @@ fn terminate(child: &mut Child) {
 /// comm (field 2) may contain spaces and parentheses, so parsing resumes
 /// after its final ')'. Returns None when the buffer cannot be parsed.
 #[cfg(unix)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn stat_state_and_pgrp(stat: &[u8]) -> Option<(char, i32)> {
     let comm_end = stat.iter().rposition(|&byte| byte == b')')?;
     let rest = std::str::from_utf8(&stat[comm_end + 1..]).ok()?;
@@ -889,6 +890,25 @@ fn ps_group_has_live_member(text: &str, pgid: i32) -> Option<bool> {
     (scanned > 0).then_some(false)
 }
 
+#[cfg(unix)]
+fn base_command(program: &Path) -> Command {
+    Command::new(program)
+}
+
+#[cfg(windows)]
+fn base_command(program: &Path) -> Command {
+    let is_batch = program.extension().is_some_and(|extension| {
+        extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
+    });
+    if is_batch {
+        let mut command = Command::new("cmd.exe");
+        command.arg("/C").arg(program);
+        command
+    } else {
+        Command::new(program)
+    }
+}
+
 fn build_command(cmd: &CommandSpec, out: &File) -> io::Result<Command> {
     let program: PathBuf = {
         let raw = Path::new(&cmd.program);
@@ -904,7 +924,7 @@ fn build_command(cmd: &CommandSpec, out: &File) -> io::Result<Command> {
     };
     let stdout_file = out.try_clone()?;
     let stderr_file = out.try_clone()?;
-    let mut command = Command::new(program);
+    let mut command = base_command(&program);
     command
         .args(&cmd.args)
         .stdin(Stdio::null())
@@ -2556,6 +2576,30 @@ mod windows_tests {
             ping_pids().into_iter().all(|pid| baseline.contains(&pid))
         });
         assert!(no_new_ping, "descendant ping process survived timeout");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_batch_shims_run_through_cmd() {
+        let dir = std::env::temp_dir().join(format!(
+            "update-agents-windows-batch-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let shim = dir.join("shim.cmd");
+        fs::write(&shim, "@echo off\r\necho shim-ok\r\n").unwrap();
+        let out = dir.join("out.log");
+        let _ = fs::File::create(&out);
+        let command = CommandSpec {
+            program: shim.to_string_lossy().into_owned(),
+            args: Vec::new(),
+        };
+        let cancel = AtomicBool::new(false);
+        let phase =
+            run_phase(&command, Duration::from_secs(10), &cancel, &out).expect("run batch shim");
+        assert!(matches!(phase, PhaseEnd::Exit(_)));
+        let output = fs::read_to_string(&out).unwrap();
+        assert!(output.contains("shim-ok"), "output: {output}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

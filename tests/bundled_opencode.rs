@@ -49,11 +49,11 @@ fn opencode_native_v2_documents_each_platform_boundary() {
     assert!(readme.contains("| Linux |"));
     assert!(readme.contains("| macOS |"));
     assert!(readme.contains("| Windows |"));
-    assert!(readme.contains("WSL has full support; Git Bash gets only binary/catalogue; native Windows is not an `update-agents` target"));
+    assert!(readme.contains(
+        "Full native Windows and WSL support; Git Bash has narrower installer/runtime coverage"
+    ));
     assert!(readme.contains(
         "without Git for Windows or an `OPENCODE_GIT_BASH_PATH` override, `opencode upgrade` exits 1 with `Git Bash is required to update OpenCode`"
     ));
-    assert!(readme.contains(
-        "when Git Bash or `OPENCODE_GIT_BASH_PATH` is available, but it is not driven by `update-agents`"
-    ));
+    assert!(readme.contains("OpenCode's curl updater needs Git Bash or `OPENCODE_GIT_BASH_PATH`."));
 }

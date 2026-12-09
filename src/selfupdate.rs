@@ -194,7 +194,8 @@ fn install_asset(release: &Value, tag: &str, latest: &Version) -> Result<(), Str
             std::env::consts::ARCH
         )
     })?;
-    let asset = format!("update-agents-{target}");
+    let executable_suffix = if cfg!(windows) { ".exe" } else { "" };
+    let asset = format!("update-agents-{target}{executable_suffix}");
     let url = asset_url(release, &asset)
         .ok_or_else(|| format!("release {tag} has no asset named {asset}"))?;
     let sums_url = asset_url(release, "sha256sums.txt")
@@ -246,6 +247,7 @@ fn install_asset(release: &Value, tag: &str, latest: &Version) -> Result<(), Str
 /// before the rename; if the new binary fails its own `--version` check the
 /// backup is restored, which keeps `self-update` — the only in-band recovery
 /// path — alive. On success the backup is removed. `staged` is consumed.
+#[cfg(unix)]
 fn replace_executable(exe: &Path, staged: &Path) -> Result<(), String> {
     verify_binary(staged).map_err(|e| format!("refusing to install staged binary: {e}"))?;
 
@@ -258,6 +260,40 @@ fn replace_executable(exe: &Path, staged: &Path) -> Result<(), String> {
     }
 
     if let Err(e) = verify_binary(exe) {
+        return match fs::rename(&backup, exe) {
+            Ok(()) => Err(format!(
+                "new binary failed to run ({e}); restored the previous binary"
+            )),
+            Err(restore) => Err(format!(
+                "new binary failed to run ({e}) and the automatic restore failed too \
+                 ({restore}); copy {} back over {}",
+                backup.display(),
+                exe.display()
+            )),
+        };
+    }
+    let _ = fs::remove_file(&backup);
+    Ok(())
+}
+
+/// Windows cannot replace a loaded `.exe` in place. Move the running binary
+/// aside, move the verified staged binary into its name, verify, and restore
+/// the original by rename if verification fails.
+#[cfg(windows)]
+fn replace_executable(exe: &Path, staged: &Path) -> Result<(), String> {
+    verify_binary(staged).map_err(|e| format!("refusing to install staged binary: {e}"))?;
+
+    let backup = backup_path(exe);
+    let _ = fs::remove_file(&backup);
+    fs::rename(exe, &backup).map_err(|e| format!("cannot back up {}: {e}", exe.display()))?;
+
+    if let Err(e) = fs::rename(staged, exe) {
+        let _ = fs::rename(&backup, exe);
+        return Err(format!("cannot replace {}: {e}", exe.display()));
+    }
+
+    if let Err(e) = verify_binary(exe) {
+        let _ = fs::remove_file(exe);
         return match fs::rename(&backup, exe) {
             Ok(()) => Err(format!(
                 "new binary failed to run ({e}); restored the previous binary"
@@ -375,8 +411,9 @@ fn create_staging_file(dir: &Path) -> Result<PathBuf, String> {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
+        let executable_suffix = if cfg!(windows) { ".exe" } else { "" };
         let path = dir.join(format!(
-            ".update-agents.{}.{nanos}.{attempt}.tmp",
+            ".update-agents.{}.{nanos}.{attempt}.tmp{executable_suffix}",
             std::process::id()
         ));
         match crate::platform::private_open_create(&path) {
@@ -417,6 +454,8 @@ fn target_triple() -> Option<&'static str> {
         ("macos", "x86_64") => "x86_64-apple-darwin",
         ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
         ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
+        ("windows", "x86_64") => "x86_64-pc-windows-msvc",
+        ("windows", "aarch64") => "aarch64-pc-windows-msvc",
         _ => return None,
     })
 }
@@ -744,6 +783,30 @@ mod tests {
             !backup_path(&exe).exists(),
             "backup consumed by the restore"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn replace_executable_renames_running_binary_and_restores_on_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "update-agents-windows-replace-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("update-agents.exe");
+        let staged = dir.join("staged.exe");
+        let current = std::env::current_exe().unwrap();
+        fs::copy(&current, &exe).unwrap();
+        fs::copy(&current, &staged).unwrap();
+
+        replace_executable(&exe, &staged).expect("replace verified exe");
+        verify_binary(&exe).expect("installed exe runs");
+        assert!(!backup_path(&exe).exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }
