@@ -798,7 +798,7 @@ fn terminate(child: &mut Child) {
 /// Parses the state and process-group id out of a /proc/<pid>/stat buffer.
 /// comm (field 2) may contain spaces and parentheses, so parsing resumes
 /// after its final ')'. Returns None when the buffer cannot be parsed.
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 fn stat_state_and_pgrp(stat: &[u8]) -> Option<(char, i32)> {
     let comm_end = stat.iter().rposition(|&byte| byte == b')')?;
     let rest = std::str::from_utf8(&stat[comm_end + 1..]).ok()?;
@@ -870,7 +870,7 @@ fn group_alive_ps(pgid: i32) -> bool {
 /// (e.g. `123 SU+`); zombies (state `Z`) are already dead and do not count
 /// as alive. Returns None when no line parsed: an empty or unreadable
 /// listing cannot prove the group dead, so the caller keeps the grace.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(all(unix, any(target_os = "macos", test)))]
 fn ps_group_has_live_member(text: &str, pgid: i32) -> Option<bool> {
     let mut scanned = 0usize;
     for line in text.lines() {
@@ -1450,7 +1450,7 @@ pub fn summary(state: &RunState, explicit: bool) -> String {
     out
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicU32;
@@ -1547,23 +1547,27 @@ mod tests {
     /// condition cancellation must guarantee for group survivors.
     /// Linux reads /proc; macOS checks the pid's state via `ps`.
     fn pid_alive(pid: i32) -> bool {
-        if !cfg!(target_os = "macos") {
-            return match fs::read(format!("/proc/{pid}/stat")) {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            match fs::read(format!("/proc/{pid}/stat")) {
                 Ok(stat) => matches!(stat_state_and_pgrp(&stat), Some((state, _)) if state != 'Z'),
                 Err(_) => false,
-            };
+            }
         }
-        let Ok(output) = std::process::Command::new("ps")
-            .arg("-o")
-            .arg("stat=")
-            .arg("-p")
-            .arg(pid.to_string())
-            .output()
-        else {
-            return false;
-        };
-        let state = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        !state.is_empty() && !state.starts_with('Z')
+        #[cfg(target_os = "macos")]
+        {
+            let Ok(output) = std::process::Command::new("ps")
+                .arg("-o")
+                .arg("stat=")
+                .arg("-p")
+                .arg(pid.to_string())
+                .output()
+            else {
+                return false;
+            };
+            let state = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            !state.is_empty() && !state.starts_with('Z')
+        }
     }
 
     #[test]
@@ -2491,6 +2495,67 @@ mod tests {
             "the test writer must exceed the cap ({log_len})"
         );
         drop(state);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    fn ping_pids() -> Vec<u32> {
+        let output = std::process::Command::new("tasklist")
+            .args(["/FI", "IMAGENAME eq PING.EXE", "/FO", "CSV", "/NH"])
+            .output();
+        let Ok(output) = output else {
+            return Vec::new();
+        };
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|line| line.contains("PING.EXE"))
+            .filter_map(|line| {
+                line.split(',')
+                    .nth(1)?
+                    .trim_matches('"')
+                    .parse::<u32>()
+                    .ok()
+            })
+            .collect()
+    }
+
+    fn wait_until_windows(timeout: Duration, mut predicate: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if predicate() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn windows_job_object_terminates_descendants_on_timeout() {
+        let dir =
+            std::env::temp_dir().join(format!("update-agents-windows-job-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("out.log");
+        let _ = fs::File::create(&out);
+        let baseline = ping_pids();
+        let command = CommandSpec {
+            program: "cmd.exe".to_string(),
+            args: vec!["/C".to_string(), "ping -n 100 127.0.0.1 >NUL".to_string()],
+        };
+        let cancel = AtomicBool::new(false);
+        let phase =
+            run_phase(&command, Duration::from_millis(500), &cancel, &out).expect("run ping");
+        assert!(matches!(phase, PhaseEnd::TimedOut), "unexpected phase end");
+        let no_new_ping = wait_until_windows(Duration::from_secs(5), || {
+            ping_pids().into_iter().all(|pid| baseline.contains(&pid))
+        });
+        assert!(no_new_ping, "descendant ping process survived timeout");
         let _ = fs::remove_dir_all(&dir);
     }
 }
