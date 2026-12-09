@@ -26,10 +26,13 @@ jobs:
         include:
           - os: linux
             runs-on: [self-hosted, linux]
+            shell: bash
           - os: macos
             runs-on: [self-hosted, macos]
+            shell: bash
           - os: windows
             runs-on: [self-hosted, windows, x64]
+            shell: cmd
     runs-on: ${{ matrix.runs-on }}
     timeout-minutes: 20
     steps:
@@ -43,10 +46,14 @@ jobs:
         with:
           components: clippy, rustfmt
       - name: Format
+        shell: ${{ matrix.shell }}
         run: cargo fmt --all -- --check
       - name: Clippy
+        shell: ${{ matrix.shell }}
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: Test
+        shell: ${{ matrix.shell }}
         run: cargo test --locked
       - name: Build
+        shell: ${{ matrix.shell }}
         run: cargo build --release --locked
