@@ -49,6 +49,10 @@ fn write_descriptor(root: &Path, shim: &Path) {
 
 fn command(root: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_update-agents"));
+    // Hermetic environment on purpose: no SystemRoot, no ComSpec, no user
+    // PATH. Batch dispatch must still work because the engine guarantees
+    // SystemRoot for cmd.exe children itself (issue #65: a cleared
+    // environment made cmd.exe exit 1 with no output at all).
     cmd.args(args)
         .env_clear()
         .env("HOME", root.join("home"))
@@ -83,8 +87,9 @@ fn native_windows_cli_runs_pathext_shim_end_to_end() {
     .expect("run update-agents");
     assert!(
         out.status.success(),
-        "status={:?} stderr={}",
+        "status={:?}\nstdout={}\nstderr={}",
         out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);

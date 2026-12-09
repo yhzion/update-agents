@@ -903,10 +903,46 @@ fn base_command(program: &Path) -> Command {
     if is_batch {
         let mut command = Command::new("cmd.exe");
         command.arg("/C").arg(program);
+        // cmd.exe silently refuses to run batch files without SystemRoot
+        // (exit 1, no output at all), so batch dispatch guarantees the
+        // variable for the child instead of trusting the launcher's
+        // environment.
+        if let Some(root) = system_root_for_children() {
+            command.env("SystemRoot", root);
+        }
         command
     } else {
         Command::new(program)
     }
+}
+
+/// The `SystemRoot` value batch dispatch must guarantee: the inherited
+/// `SystemRoot` (or `windir`), or the parent of the real system directory
+/// when a launcher cleared the environment. Every real shell, service, and
+/// the Task Scheduler set it; this only covers programmatic launchers that
+/// cleared it, where the failure would otherwise be a silent exit 1.
+#[cfg(windows)]
+fn system_root_for_children() -> Option<std::ffi::OsString> {
+    std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("windir"))
+        .or_else(system_root_from_api)
+}
+
+/// Derives the Windows directory from `GetSystemDirectoryW` (`...\System32`
+/// or `...\SysWow64`), whose parent is the real SystemRoot even for a 32-bit
+/// process redirected into SysWOW64.
+#[cfg(windows)]
+fn system_root_from_api() -> Option<std::ffi::OsString> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    let mut buf = [0u16; 260];
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+    if len == 0 || len as usize >= buf.len() {
+        return None;
+    }
+    let dir = PathBuf::from(std::ffi::OsString::from_wide(&buf[..len as usize]));
+    dir.parent().map(|parent| parent.as_os_str().to_os_string())
 }
 
 fn build_command(cmd: &CommandSpec, out: &File) -> io::Result<Command> {
@@ -2601,5 +2637,25 @@ mod windows_tests {
         let output = fs::read_to_string(&out).unwrap();
         assert!(output.contains("shim-ok"), "output: {output}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Without SystemRoot, cmd.exe exits 1 with no output at all when asked
+    /// to run a batch file; the batch dispatch must always supply one.
+    #[test]
+    fn batch_dispatch_guarantees_system_root() {
+        let root = system_root_for_children().expect("SystemRoot resolves on Windows");
+        assert!(!root.is_empty());
+    }
+
+    #[test]
+    fn system_root_api_fallback_is_the_windows_directory() {
+        let root = system_root_from_api().expect("GetSystemDirectoryW resolves on Windows");
+        let path = PathBuf::from(root);
+        assert!(path.is_dir(), "{} is not a directory", path.display());
+        assert!(
+            path.join("System32").is_dir() || path.join("SysWow64").is_dir(),
+            "{} does not look like the Windows directory",
+            path.display()
+        );
     }
 }
