@@ -91,7 +91,7 @@ when their descriptors use the same resource.
 
 The bundled commands assume the installation methods listed below. OpenCode
 Native v2 runs `opencode upgrade`, which auto-detects the installation method;
-Bun is not required. Kimi CLI and Vibe use uv, and Cline and Crush use npm.
+Bun is not required. Vibe uses uv, and Cline and Crush use npm.
 Review or adapt the catalogue if your tools were installed differently. A tool
 installed through Homebrew is best updated with `brew upgrade <formula>`:
 several vendor updaters replace the Homebrew copy in place, which leaves brew's
@@ -258,8 +258,9 @@ resolved executable paths and preflight state on your machine.
 | `muse` | Muse Code | `env MUSE_SYNC_UPDATE=1 muse --version` |
 | `omp` | OMP | `omp update` |
 | `opencode` | OpenCode | `opencode upgrade` |
+| `vibe` | Vibe | `uv tool upgrade mistral-vibe` |
 
-Installation caveats for three of these:
+Installation caveats for some of these:
 
 - `droid`: npm builds ship with auto-update disabled at build time, and
   `droid update` exists only in the standalone install. Use the standalone
@@ -268,6 +269,10 @@ Installation caveats for three of these:
   version directory. Switching node versions moves the global install, so the
   path resolved from cron may differ from your login shell. Point the cron
   `PATH` at the active node version, or install these globally outside nvm.
+- `vibe`: the bundled descriptor runs `uv tool upgrade mistral-vibe` instead
+  of `vibe update`, which asks for interactive confirmation. This matches a
+  uv tool install; run `uv tool dir` to locate the tool directory on your
+  platform.
 
 ### OpenCode Native v2 platforms
 
