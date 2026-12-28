@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.1.8-06B6D4" alt="Version 0.1.8">
+  <img src="https://img.shields.io/badge/version-0.1.9-06B6D4" alt="Version 0.1.9">
   <img src="https://img.shields.io/badge/Rust-2024-DEA584?logo=rust" alt="Rust edition 2024">
   <img src="https://img.shields.io/badge/TUI-Ratatui-06B6D4" alt="Ratatui terminal interface">
   <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-4B5563" alt="Linux, macOS, and Windows">
@@ -174,7 +174,8 @@ It downloads the asset for your OS/architecture, verifies its SHA-256 against
 the release's `sha256sums.txt`, and atomically replaces the running
 executable. The running path is canonicalized first, so invoking the
 `~/.local/bin` symlink still replaces the canonical file every other name —
-cron included — executes.
+cron included — executes. `self-update` replaces only the binary; rerun
+`scripts/install.sh` to refresh the bundled catalogue after descriptor changes.
 Interactive dashboard runs also check for a newer release once a day and ask
 `Update now? [y/N]`; `--plain` and background runs print a one-line notice
 instead. The check is best-effort and never blocks or fails a run.
