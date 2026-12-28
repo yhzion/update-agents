@@ -91,7 +91,8 @@ when their descriptors use the same resource.
 
 The bundled commands assume the installation methods listed below. OpenCode
 Native v2 runs `opencode upgrade`, which auto-detects the installation method;
-Bun is not required. Vibe uses uv, and Cline and Crush use npm.
+Bun is not required. Vibe and mini-SWE-agent use uv, and Cline and Crush use
+npm.
 Review or adapt the catalogue if your tools were installed differently. A tool
 installed through Homebrew is best updated with `brew upgrade <formula>`:
 several vendor updaters replace the Homebrew copy in place, which leaves brew's
@@ -255,6 +256,7 @@ resolved executable paths and preflight state on your machine.
 | `droid` | Factory Droid | `droid update` |
 | `goose` | Goose | `goose update` |
 | `grok` | Grok CLI | `grok update` |
+| `mini` | mini-SWE-agent | `uv tool upgrade mini-swe-agent` |
 | `muse` | Muse Code | `env MUSE_SYNC_UPDATE=1 muse --version` |
 | `omp` | OMP | `omp update` |
 | `opencode` | OpenCode | `opencode upgrade` |
@@ -273,6 +275,9 @@ Installation caveats for some of these:
   of `vibe update`, which asks for interactive confirmation. This matches a
   uv tool install; run `uv tool dir` to locate the tool directory on your
   platform.
+- `mini`: mini-SWE-agent 3.1.0 has no `--version` option, so the descriptor
+  reads stdout line 0 of `mini --help` (`This is mini-swe-agent version
+  3.1.0.`). Updates run `uv tool upgrade mini-swe-agent`.
 
 ### OpenCode Native v2 platforms
 
