@@ -91,8 +91,8 @@ when their descriptors use the same resource.
 
 The bundled commands assume the installation methods listed below. OpenCode
 Native v2 runs `opencode upgrade`, which auto-detects the installation method;
-Bun is not required. Vibe and mini-SWE-agent use uv, and Cline and Crush use
-npm.
+Bun is not required. Vibe and mini-SWE-agent use uv, and Cline, Crush, and
+dsh use npm.
 Review or adapt the catalogue if your tools were installed differently. A tool
 installed through Homebrew is best updated with `brew upgrade <formula>`:
 several vendor updaters replace the Homebrew copy in place, which leaves brew's
@@ -254,6 +254,7 @@ resolved executable paths and preflight state on your machine.
 | `crush` | Crush | `npm install -g @charmland/crush@latest` |
 | `dcode` | Deep Agents Code | `dcode update` |
 | `droid` | Factory Droid | `droid update` |
+| `dsh` | DeepSeek Harness | `npm install -g @deepseek-ai/dsh@latest` |
 | `goose` | Goose | `goose update` |
 | `grok` | Grok CLI | `grok update` |
 | `mini` | mini-SWE-agent | `uv tool upgrade mini-swe-agent` |
@@ -267,7 +268,7 @@ Installation caveats for some of these:
 - `droid`: npm builds ship with auto-update disabled at build time, and
   `droid update` exists only in the standalone install. Use the standalone
   installer if you want this tool to keep droid current.
-- `cline` and `crush`: the npm global prefix may resolve through an nvm
+- `cline`, `crush`, and `dsh`: the npm global prefix may resolve through an nvm
   version directory. Switching node versions moves the global install, so the
   path resolved from cron may differ from your login shell. Point the cron
   `PATH` at the active node version, or install these globally outside nvm.
