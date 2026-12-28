@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "dsh",
+  "label": "DeepSeek Harness",
+  "installed": "dsh",
+  "update": { "program": "npm", "args": ["install", "-g", "@deepseek-ai/dsh@latest"] },
+  "version": { "program": "dsh", "args": ["--version"] },
+  "version_line": 0,
+  "resource": "npm-global",
+  "failure_contains": [],
+  "checks": []
+}
