@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "mini",
+  "label": "mini-SWE-agent",
+  "installed": "mini",
+  "update": { "program": "uv", "args": ["tool", "upgrade", "mini-swe-agent"] },
+  "version": { "program": "mini", "args": ["--help"] },
+  "version_line": 0,
+  "resource": "uv-tools",
+  "failure_contains": [],
+  "checks": []
+}
