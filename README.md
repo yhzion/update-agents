@@ -174,7 +174,8 @@ It downloads the asset for your OS/architecture, verifies its SHA-256 against
 the release's `sha256sums.txt`, and atomically replaces the running
 executable. The running path is canonicalized first, so invoking the
 `~/.local/bin` symlink still replaces the canonical file every other name —
-cron included — executes.
+cron included — executes. `self-update` replaces only the binary; rerun
+`scripts/install.sh` to refresh the bundled catalogue after descriptor changes.
 Interactive dashboard runs also check for a newer release once a day and ask
 `Update now? [y/N]`; `--plain` and background runs print a one-line notice
 instead. The check is best-effort and never blocks or fails a run.
