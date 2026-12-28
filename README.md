@@ -270,8 +270,9 @@ Installation caveats for some of these:
   path resolved from cron may differ from your login shell. Point the cron
   `PATH` at the active node version, or install these globally outside nvm.
 - `vibe`: the bundled descriptor runs `uv tool upgrade mistral-vibe` instead
-  of `vibe update`, which asks for interactive confirmation. This matches the
-  uv tool install rooted at `~/.local/share/uv/tools/mistral-vibe`.
+  of `vibe update`, which asks for interactive confirmation. This matches a
+  uv tool install; run `uv tool dir` to locate the tool directory on your
+  platform.
 
 ### OpenCode Native v2 platforms
 
